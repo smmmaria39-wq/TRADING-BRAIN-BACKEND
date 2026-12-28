@@ -1,0 +1,6 @@
+// ===============================================
+// File: src/api/middleware/rate-limiter.js
+// Purpose: Apply a bounded in-memory request rate limit to sensitive API routes.
+// ===============================================
+export function createRateLimiter({windowMs=60000,max=60,keyGenerator=req=>req.ip??'unknown'}={}){if(!Number.isFinite(windowMs)||windowMs<1000||!Number.isInteger(max)||max<1)throw new Error('Invalid rate limiter configuration.');const hits=new Map();let operations=0;return (req,res,next)=>{const now=Date.now(),key=String(keyGenerator(req));let item=hits.get(key);if(!item||now-item.start>=windowMs)item={start:now,count:0};item.count++;hits.set(key,item);if(++operations%500===0)for(const [k,v] of hits)if(now-v.start>=windowMs)hits.delete(k);res.setHeader('RateLimit-Limit',String(max));res.setHeader('RateLimit-Remaining',String(Math.max(0,max-item.count)));if(item.count>max){res.setHeader('Retry-After',String(Math.ceil((windowMs-(now-item.start))/1000)));return res.status(429).json({success:false,error:{code:'RATE_LIMITED',message:'Too many requests. Try again later.'}});}next();};}
+export const apiRateLimiter=createRateLimiter();export const authRateLimiter=createRateLimiter({windowMs:60000,max:10});export default apiRateLimiter;
