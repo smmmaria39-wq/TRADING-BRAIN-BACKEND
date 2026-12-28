@@ -1,0 +1,159 @@
+
+// ===============================================
+// File: src/config/environment.js
+// Purpose: Parse and validate environment configuration; fail fast on unsafe production settings.
+// ===============================================
+
+const required = (env, key) => {
+  const value = env[key]?.trim();
+
+  if (!value) {
+    throw new Error(`Missing required environment variable: ${key}`);
+  }
+
+  return value;
+};
+
+const list = (value) =>
+  String(value ?? '')
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean);
+
+export function loadEnvironment(env = process.env) {
+  const nodeEnv = String(env.NODE_ENV || 'development')
+    .trim()
+    .toLowerCase();
+
+  const mode = String(env.DEFAULT_MODE || 'PAPER')
+    .trim()
+    .toUpperCase();
+
+  if (mode !== 'PAPER') {
+    throw new Error(
+      'DEFAULT_MODE must be PAPER. Live execution is not supported.'
+    );
+  }
+
+  const timeframeList = list(env.DEFAULT_TIMEFRAMES || 'M5,M15')
+    .map((timeframe) => timeframe.toUpperCase());
+
+  if (
+    !timeframeList.includes('M5') ||
+    !timeframeList.includes('M15')
+  ) {
+    throw new Error(
+      'DEFAULT_TIMEFRAMES must include both M5 and M15.'
+    );
+  }
+
+  const origins = list(env.ALLOWED_ORIGINS);
+
+  if (origins.includes('*')) {
+    throw new Error(
+      'ALLOWED_ORIGINS cannot contain a wildcard when credentials may be used.'
+    );
+  }
+
+  const port = Number(env.PORT || 8080);
+
+  if (
+    !Number.isInteger(port) ||
+    port < 1 ||
+    port > 65535
+  ) {
+    throw new Error('PORT must be a valid TCP port.');
+  }
+
+  const logLevel = String(env.LOG_LEVEL || 'info')
+    .trim()
+    .toLowerCase();
+
+  if (!['debug', 'info', 'warn', 'error'].includes(logLevel)) {
+    throw new Error(
+      'LOG_LEVEL must be debug, info, warn or error.'
+    );
+  }
+
+  // Convert escaped newline sequences from .env into real newlines.
+  // This supports Firebase private keys stored with \n characters.
+  const firebasePrivateKey = String(
+    env.FIREBASE_PRIVATE_KEY || ''
+  ).replace(/\\n/g, '\n');
+
+  const config = {
+    appName: String(env.APP_NAME || 'TRADING_BRAIN').trim(),
+    nodeEnv,
+    port,
+    host: '0.0.0.0',
+
+    dashboardUsername: String(
+      env.DASHBOARD_USERNAME || ''
+    ).trim(),
+
+    dashboardPasswordHash: String(
+      env.DASHBOARD_PASSWORD_HASH || ''
+    ).trim(),
+
+    firebase: {
+      projectId: String(
+        env.FIREBASE_PROJECT_ID || ''
+      ).trim(),
+
+      databaseURL: String(
+        env.FIREBASE_DATABASE_URL || ''
+      ).trim(),
+
+      clientEmail: String(
+        env.FIREBASE_CLIENT_EMAIL || ''
+      ).trim(),
+
+      privateKey: firebasePrivateKey
+    },
+
+    connectorApiSecret: String(
+      env.CONNECTOR_API_SECRET || ''
+    ).trim(),
+
+    allowedOrigins: origins,
+
+    defaultMode: mode,
+    defaultTimeframes: timeframeList,
+    logLevel
+  };
+
+  if (nodeEnv === 'production') {
+    for (const key of [
+      'FIREBASE_PROJECT_ID',
+      'FIREBASE_DATABASE_URL',
+      'FIREBASE_CLIENT_EMAIL',
+      'FIREBASE_PRIVATE_KEY',
+      'CONNECTOR_API_SECRET',
+      'DASHBOARD_USERNAME',
+      'DASHBOARD_PASSWORD_HASH'
+    ]) {
+      required(env, key);
+    }
+
+    if (!origins.length) {
+      throw new Error(
+        'ALLOWED_ORIGINS must contain at least one exact dashboard origin in production.'
+      );
+    }
+
+    if (!/^https:\/\//i.test(config.firebase.databaseURL)) {
+      throw new Error(
+        'FIREBASE_DATABASE_URL must be a valid HTTPS Realtime Database URL in production.'
+      );
+    }
+  }
+
+  Object.freeze(config.firebase);
+  Object.freeze(config.allowedOrigins);
+  Object.freeze(config.defaultTimeframes);
+
+  return Object.freeze(config);
+}
+
+// Load and validate the environment when this module is imported.
+export const environment = loadEnvironment();
