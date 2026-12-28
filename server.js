@@ -1,11 +1,11 @@
 
- // ===============================================
- // File: server.js
- // Purpose: Main TRADING_BRAIN backend entry point.
- //          Initializes configuration, Firebase, Express,
- //          backend services, API routes, security middleware
- //          and graceful shutdown.
- // ===============================================
+// ===============================================
+// File: server.js
+// Purpose: Main TRADING_BRAIN backend entry point.
+//          Initializes configuration, Firebase, Express,
+//          backend services, API routes, security middleware
+//          and graceful shutdown.
+// ===============================================
 
 import express from 'express';
 import helmet from 'helmet';
@@ -28,6 +28,9 @@ import { DB_PATHS } from './src/database/database.schema.js';
 // Repositories
 import { connectorRepository } from './src/database/connector.repository.js';
 import { marketDataRepository } from './src/database/market-data.repository.js';
+import { decisionsRepository } from './src/database/decisions.repository.js';
+import { tradesRepository } from './src/database/trades.repository.js';
+import { analyticsRepository } from './src/database/analytics.repository.js';
 
 // Backend services
 import { ConnectorService } from './src/services/connector.service.js';
@@ -36,10 +39,14 @@ import AuthenticationService, {
   verifyDashboardPassword
 } from './src/services/authentication.service.js';
 
+// Monitoring and controls
+import { HealthMonitor } from './src/monitoring/health-monitor.js';
+import { BotController } from './src/controls/bot.controller.js';
+
 // API middleware
-import {
-  apiRateLimiter
-} from './src/api/middleware/rate-limiter.js';
+import { apiRateLimiter } from './src/api/middleware/rate-limiter.js';
+import dashboardAuth from './src/api/middleware/dashboard-auth.js';
+import { asyncHandler } from './src/api/middleware/authentication.js';
 
 import errorHandler, {
   notFoundHandler
@@ -72,14 +79,20 @@ const SUPPORTED_TIMEFRAMES = Object.freeze([
   'M15'
 ]);
 
+const DEFAULT_SETTINGS = Object.freeze({
+  mode: 'PAPER',
+  enabled: false,
+  symbols: SUPPORTED_INSTRUMENTS,
+  timeframes: SUPPORTED_TIMEFRAMES
+});
+
 let httpServer = null;
 let shutdownStarted = false;
 let startupTimestamp = null;
 let activeServices = null;
 
 /**
- * Read an explicitly configured connector heartbeat age.
- * No default timeout is invented.
+ * Read explicitly configured connector heartbeat age.
  */
 function getConnectorHeartbeatMaxAge() {
   const value = Number(
@@ -96,7 +109,70 @@ function getConnectorHeartbeatMaxAge() {
 }
 
 /**
- * Initializes backend service dependencies.
+ * Safely compare dashboard usernames.
+ */
+function usernameMatches(username) {
+  if (
+    typeof username !== 'string' ||
+    typeof environment.dashboardUsername !== 'string'
+  ) {
+    return false;
+  }
+
+  const supplied = Buffer.from(username);
+  const expected = Buffer.from(environment.dashboardUsername);
+
+  return (
+    supplied.length === expected.length &&
+    timingSafeEqual(supplied, expected)
+  );
+}
+
+/**
+ * Read the current persisted brain settings and safety controls.
+ * The system remains disabled unless explicitly enabled.
+ */
+async function readBrainSettings() {
+  const [savedSettings, controls] = await Promise.all([
+    databaseService.get(DB_PATHS.brainSettings),
+    databaseService.get(DB_PATHS.controls)
+  ]);
+
+  return {
+    ...DEFAULT_SETTINGS,
+    ...(savedSettings && typeof savedSettings === 'object'
+      ? savedSettings
+      : {}),
+    mode: 'PAPER',
+    enabled:
+      savedSettings?.enabled === true &&
+      controls?.enabled !== false,
+    paused: controls?.paused === true,
+    pauseReason: controls?.pauseReason || null,
+    emergencyStop: controls?.emergencyStop === true
+  };
+}
+
+/**
+ * Initializes readiness checks.
+ */
+function initializeHealthMonitor() {
+  return new HealthMonitor({
+    checks: {
+      firebase: async () => {
+        await databaseService.get(DB_PATHS.systemStatus);
+        return true;
+      },
+
+      paperMode: async () => {
+        return environment.defaultMode === 'PAPER';
+      }
+    }
+  });
+}
+
+/**
+ * Initializes backend services and dashboard adapters.
  */
 function initializeServices() {
   const heartbeatService = new HeartbeatService({
@@ -109,21 +185,23 @@ function initializeServices() {
     sessionSecret: environment.dashboardSessionSecret,
     sessionLifetimeMs: environment.dashboardSessionLifetimeMs,
     connectorSecret: environment.connectorApiSecret,
-    dashboardCredentialVerifier: async ({ username, password } = {}) => {
-      const usernameMatches =
-        typeof username === 'string' &&
-        Buffer.from(username).length === Buffer.from(environment.dashboardUsername).length &&
-        timingSafeEqual(
-          Buffer.from(username),
-          Buffer.from(environment.dashboardUsername)
-        );
 
-      if (!usernameMatches) return null;
+    dashboardCredentialVerifier: async ({
+      username,
+      password
+    } = {}) => {
+      if (!usernameMatches(username)) {
+        return null;
+      }
+
       const passwordMatches = await verifyDashboardPassword(
         password,
         environment.dashboardPasswordHash
       );
-      return passwordMatches ? environment.dashboardUsername : null;
+
+      return passwordMatches
+        ? environment.dashboardUsername
+        : null;
     }
   });
 
@@ -135,12 +213,13 @@ function initializeServices() {
     supportedTimeframes: SUPPORTED_TIMEFRAMES
   });
 
+  // -----------------------------------------------
+  // Market service
+  // -----------------------------------------------
+
   const marketService = Object.freeze({
-    async listCandles({
-      params,
-      query
-    } = {}) {
-      const limit = Number(query?.limit ?? 100);
+    async listCandles({ params = {}, query = {} } = {}) {
+      const limit = Number(query.limit ?? 100);
 
       return marketDataRepository.getCandles(
         params.symbol,
@@ -150,11 +229,267 @@ function initializeServices() {
     }
   });
 
+  // -----------------------------------------------
+  // Dashboard overview service
+  // -----------------------------------------------
+
+  const dashboardService = Object.freeze({
+    async getOverview() {
+      const [
+        systemStatus,
+        controls,
+        account,
+        positions,
+        performance,
+        notifications
+      ] = await Promise.all([
+        databaseService.get(DB_PATHS.systemStatus),
+        databaseService.get(DB_PATHS.controls),
+        tradesRepository.getVirtualAccount(),
+        tradesRepository.listPositions({ limit: 500 }),
+        analyticsRepository.getPerformanceSummary(),
+        databaseService.get('notifications')
+      ]);
+
+      const positionList = Array.isArray(positions)
+        ? positions
+        : [];
+
+      const notificationList = Object.values(
+        notifications || {}
+      )
+        .filter(item => item && typeof item === 'object')
+        .sort((a, b) =>
+          String(b.createdAt || b.timestamp || '')
+            .localeCompare(
+              String(a.createdAt || a.timestamp || '')
+            )
+        )
+        .slice(0, 20);
+
+      return {
+        mode: 'PAPER',
+
+        status: systemStatus?.status || 'INITIALIZING',
+
+        systemStatus: systemStatus || null,
+
+        controls: {
+          enabled: controls?.enabled === true,
+          paused: controls?.paused === true,
+          pauseReason: controls?.pauseReason || null,
+          emergencyStop: controls?.emergencyStop === true
+        },
+
+        account: account || null,
+
+        positions: {
+          total: positionList.length,
+          open: positionList.filter(
+            item => item.status === 'OPEN'
+          ).length,
+          closed: positionList.filter(
+            item => item.status === 'CLOSED'
+          ).length
+        },
+
+        performance: performance || null,
+
+        recentActivity: notificationList,
+
+        timestamp: new Date().toISOString()
+      };
+    }
+  });
+
+  // -----------------------------------------------
+  // Virtual account service
+  // -----------------------------------------------
+
+  const accountService = Object.freeze({
+    async getVirtualAccount() {
+      const account = await tradesRepository.getVirtualAccount();
+
+      return account || {
+        mode: 'PAPER',
+        initialized: false,
+        balance: null,
+        equity: null,
+        realizedPnl: null,
+        unrealizedPnl: null
+      };
+    }
+  });
+
+  // -----------------------------------------------
+  // Decisions service
+  // -----------------------------------------------
+
+  const decisionsService = Object.freeze({
+    async listDecisions({ query = {} } = {}) {
+      const limit = Math.min(
+        Math.max(Number(query.limit) || 100, 1),
+        500
+      );
+
+      const requestedSymbol = query.symbol
+        ? String(query.symbol).toUpperCase()
+        : null;
+
+      const symbols = requestedSymbol
+        ? [requestedSymbol]
+        : SUPPORTED_INSTRUMENTS;
+
+      const results = await Promise.all(
+        symbols.map(symbol =>
+          decisionsRepository.listDecisions(symbol, limit)
+        )
+      );
+
+      return results
+        .flat()
+        .sort((a, b) =>
+          String(b.recordedAt || '')
+            .localeCompare(String(a.recordedAt || ''))
+        )
+        .slice(0, limit);
+    }
+  });
+
+  // -----------------------------------------------
+  // Virtual trades service
+  // -----------------------------------------------
+
+  const tradesService = Object.freeze({
+    async listTrades({ query = {} } = {}) {
+      const limit = Math.min(
+        Math.max(Number(query.limit) || 200, 1),
+        500
+      );
+
+      const status = query.status
+        ? String(query.status).toUpperCase()
+        : undefined;
+
+      if (
+        status &&
+        !['OPEN', 'CLOSED'].includes(status)
+      ) {
+        throw new Error('Invalid virtual position status.');
+      }
+
+      return tradesRepository.listPositions({
+        status,
+        limit
+      });
+    }
+  });
+
+  // -----------------------------------------------
+  // Analytics service
+  // -----------------------------------------------
+
+  const analyticsService = Object.freeze({
+    async getAnalytics({ query = {} } = {}) {
+      const summary =
+        await analyticsRepository.getPerformanceSummary();
+
+      let aggregate = null;
+
+      if (query.period && query.key) {
+        aggregate = await analyticsRepository.getAggregate(
+          String(query.period),
+          String(query.key)
+        );
+      }
+
+      return {
+        mode: 'PAPER',
+        summary: summary || null,
+        aggregate,
+        timestamp: new Date().toISOString()
+      };
+    }
+  });
+
+  // -----------------------------------------------
+  // Settings service
+  // -----------------------------------------------
+
+  const settingsService = Object.freeze({
+    async getSettings() {
+      return readBrainSettings();
+    },
+
+    async updateSettings({ body = {} } = {}) {
+      if (
+        !body ||
+        typeof body !== 'object' ||
+        Array.isArray(body)
+      ) {
+        throw new TypeError('Settings payload must be an object.');
+      }
+
+      const allowedKeys = new Set(['enabled']);
+
+      for (const key of Object.keys(body)) {
+        if (!allowedKeys.has(key)) {
+          throw new Error(
+            `Setting "${key}" cannot be changed through this endpoint.`
+          );
+        }
+      }
+
+      if (
+        Object.hasOwn(body, 'enabled') &&
+        typeof body.enabled !== 'boolean'
+      ) {
+        throw new TypeError('enabled must be a boolean.');
+      }
+
+      if (Object.hasOwn(body, 'enabled')) {
+        await databaseService.update(
+          DB_PATHS.brainSettings,
+          {
+            enabled: body.enabled,
+            mode: 'PAPER',
+            updatedAt: new Date().toISOString()
+          }
+        );
+      }
+
+      return readBrainSettings();
+    }
+  });
+
+  // -----------------------------------------------
+  // Health and control services
+  // -----------------------------------------------
+
+  const healthMonitor = initializeHealthMonitor();
+
+  const botController = new BotController({
+    readinessCheck: async () => {
+      const result = await healthMonitor.checkReadiness();
+      return result.ready === true;
+    }
+  });
+
   return Object.freeze({
     connector: connectorService,
     authentication: authenticationService,
     market: marketService,
-    heartbeat: heartbeatService
+    heartbeat: heartbeatService,
+
+    dashboard: dashboardService,
+    account: accountService,
+    decisions: decisionsService,
+    trades: tradesService,
+    analytics: analyticsService,
+    settings: settingsService,
+
+    healthMonitor,
+    botController
   });
 }
 
@@ -167,9 +502,9 @@ export function createApp({ services = activeServices } = {}) {
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
 
-  // Make initialized backend services available to controllers.
   app.locals.services = services || {};
-  app.locals.dashboardSessionLifetimeMs = environment.dashboardSessionLifetimeMs;
+  app.locals.dashboardSessionLifetimeMs =
+    environment.dashboardSessionLifetimeMs;
 
   // Request correlation ID.
   app.use((req, res, next) => {
@@ -188,7 +523,7 @@ export function createApp({ services = activeServices } = {}) {
   // Security headers.
   app.use(helmet());
 
-  // Restrict browser origins to configured dashboard origins.
+  // CORS.
   app.use(cors({
     origin(origin, callback) {
       if (!origin) {
@@ -203,7 +538,9 @@ export function createApp({ services = activeServices } = {}) {
         new Error('Origin is not allowed by CORS.')
       );
     },
+
     credentials: true,
+
     methods: [
       'GET',
       'POST',
@@ -212,6 +549,7 @@ export function createApp({ services = activeServices } = {}) {
       'DELETE',
       'OPTIONS'
     ],
+
     allowedHeaders: [
       'Content-Type',
       'Authorization',
@@ -219,13 +557,12 @@ export function createApp({ services = activeServices } = {}) {
       'X-Connector-ID',
       'X-Connector-Secret'
     ],
+
     exposedHeaders: ['X-Request-ID']
   }));
 
-  // Response compression.
   app.use(compression());
 
-  // Request body parsing.
   app.use(express.json({
     limit: '1mb',
     strict: true
@@ -238,7 +575,6 @@ export function createApp({ services = activeServices } = {}) {
 
   app.use(cookieParser());
 
-  // General API rate limiting.
   app.use(API_PREFIX, apiRateLimiter);
 
   // Root service information.
@@ -254,21 +590,27 @@ export function createApp({ services = activeServices } = {}) {
     });
   });
 
-  // Railway health-check endpoint.
+  // Railway health check.
   app.get('/health', (req, res) => {
     res.status(200).json({
       success: true,
       status: 'RUNNING',
       mode: 'PAPER',
+
       uptimeSeconds: startupTimestamp
-        ? Math.floor((Date.now() - startupTimestamp) / 1000)
+        ? Math.floor(
+            (Date.now() - startupTimestamp) / 1000
+          )
         : 0,
+
       timestamp: new Date().toISOString()
     });
   });
 
-  // Versioned API routes.
+  // Authentication routes.
   app.use(`${API_PREFIX}/auth`, authRoutes);
+
+  // Existing API routes.
   app.use(`${API_PREFIX}/health`, healthRoutes);
   app.use(`${API_PREFIX}/connector`, connectorRoutes);
   app.use(`${API_PREFIX}/market`, marketRoutes);
@@ -279,6 +621,87 @@ export function createApp({ services = activeServices } = {}) {
   app.use(`${API_PREFIX}/analytics`, analyticsRoutes);
   app.use(`${API_PREFIX}/dashboard`, dashboardRoutes);
   app.use(`${API_PREFIX}/settings`, settingsRoutes);
+
+  // -----------------------------------------------
+  // Dashboard control endpoints
+  // -----------------------------------------------
+
+  app.post(
+    `${API_PREFIX}/controls/pause`,
+    dashboardAuth,
+    asyncHandler(async (req, res) => {
+      const reason = req.body?.reason;
+
+      if (
+        typeof reason !== 'string' ||
+        !reason.trim()
+      ) {
+        return res.status(400).json({
+          success: false,
+          error: {
+            code: 'INVALID_PAUSE_REASON',
+            message: 'A pause reason is required.'
+          },
+          requestId: req.id
+        });
+      }
+
+      const data = await req.app.locals.services
+        .botController.pause(reason.trim());
+
+      return res.status(200).json({
+        success: true,
+        data,
+        requestId: req.id
+      });
+    })
+  );
+
+  app.post(
+    `${API_PREFIX}/controls/resume`,
+    dashboardAuth,
+    asyncHandler(async (req, res) => {
+      const data = await req.app.locals.services
+        .botController.resume('dashboard');
+
+      return res.status(200).json({
+        success: true,
+        data,
+        requestId: req.id
+      });
+    })
+  );
+
+  app.post(
+    `${API_PREFIX}/controls/stop`,
+    dashboardAuth,
+    asyncHandler(async (req, res) => {
+      const reason = req.body?.reason;
+
+      if (
+        typeof reason !== 'string' ||
+        !reason.trim()
+      ) {
+        return res.status(400).json({
+          success: false,
+          error: {
+            code: 'INVALID_STOP_REASON',
+            message: 'A stop reason is required.'
+          },
+          requestId: req.id
+        });
+      }
+
+      const data = await req.app.locals.services
+        .botController.stop(reason.trim(), 'dashboard');
+
+      return res.status(200).json({
+        success: true,
+        data,
+        requestId: req.id
+      });
+    })
+  );
 
   // Unknown endpoint handler.
   app.use(notFoundHandler);
@@ -291,15 +714,19 @@ export function createApp({ services = activeServices } = {}) {
 
 /**
  * Verifies Firebase initialization and database connectivity.
- * The server does not begin listening if this check fails.
  */
 async function verifyDatabaseConnection() {
   initializeFirebase();
 
   await databaseService.get(DB_PATHS.systemStatus);
 
-  console.log('[TRADING_BRAIN] Firebase Admin initialized.');
-  console.log('[TRADING_BRAIN] Realtime Database connection verified.');
+  console.log(
+    '[TRADING_BRAIN] Firebase Admin initialized.'
+  );
+
+  console.log(
+    '[TRADING_BRAIN] Realtime Database connection verified.'
+  );
 }
 
 /**
@@ -330,8 +757,14 @@ export async function startServer() {
   console.log('===============================================');
   console.log('          TRADING_BRAIN STARTING');
   console.log('===============================================');
-  console.log(`[TRADING_BRAIN] Environment: ${environment.nodeEnv}`);
-  console.log(`[TRADING_BRAIN] Mode: ${environment.defaultMode}`);
+
+  console.log(
+    `[TRADING_BRAIN] Environment: ${environment.nodeEnv}`
+  );
+
+  console.log(
+    `[TRADING_BRAIN] Mode: ${environment.defaultMode}`
+  );
 
   if (environment.defaultMode !== 'PAPER') {
     throw new Error(
@@ -340,52 +773,112 @@ export async function startServer() {
   }
 
   try {
-    // Step 1: Initialize and verify Firebase.
+    // Step 1: Firebase.
     await verifyDatabaseConnection();
 
-    // Step 2: Initialize backend services and dependencies.
+    // Step 2: Initialize services.
     activeServices = initializeServices();
 
-    console.log('[TRADING_BRAIN] Connector repository initialized.');
-    console.log('[TRADING_BRAIN] Market-data repository initialized.');
-    console.log('[TRADING_BRAIN] Heartbeat service initialized.');
-    console.log('[TRADING_BRAIN] Connector service initialized.');
-    console.log('[TRADING_BRAIN] Dashboard authentication service initialized.');
+    console.log(
+      '[TRADING_BRAIN] Connector repository initialized.'
+    );
+
+    console.log(
+      '[TRADING_BRAIN] Market-data repository initialized.'
+    );
+
+    console.log(
+      '[TRADING_BRAIN] Decision repository initialized.'
+    );
+
+    console.log(
+      '[TRADING_BRAIN] Virtual trades repository initialized.'
+    );
+
+    console.log(
+      '[TRADING_BRAIN] Analytics repository initialized.'
+    );
+
+    console.log(
+      '[TRADING_BRAIN] Authentication service initialized.'
+    );
+
+    console.log(
+      '[TRADING_BRAIN] Dashboard services initialized.'
+    );
+
+    console.log(
+      '[TRADING_BRAIN] Dashboard control endpoints initialized.'
+    );
 
     // Step 3: Persist startup status.
     await recordStartup();
 
-    // Step 4: Create the HTTP application with initialized services.
+    // Step 4: Create application.
     const app = createApp({
       services: activeServices
     });
 
-    // Step 5: Start listening on Railway's assigned port.
-    httpServer = await new Promise((resolveServer, rejectServer) => {
-      const server = app.listen(
-        environment.port,
-        environment.host,
-        () => resolveServer(server)
-      );
+    // Step 5: Start HTTP server.
+    httpServer = await new Promise(
+      (resolveServer, rejectServer) => {
+        const server = app.listen(
+          environment.port,
+          environment.host,
+          () => resolveServer(server)
+        );
 
-      server.once('error', rejectServer);
-    });
+        server.once('error', rejectServer);
+      }
+    );
 
     startupTimestamp = Date.now();
 
-    // Step 6: Display successful startup information.
+    // Step 6: Startup confirmation.
     console.log('');
+
     console.log('===============================================');
     console.log('  BOT HAS SUCCESSFULLY STARTED');
     console.log('===============================================');
-    console.log(`[TRADING_BRAIN] Application: ${APP_NAME}`);
+
+    console.log(
+      `[TRADING_BRAIN] Application: ${APP_NAME}`
+    );
+
     console.log('[TRADING_BRAIN] Mode: PAPER');
-    console.log(`[TRADING_BRAIN] Host: ${environment.host}`);
-    console.log(`[TRADING_BRAIN] Port: ${environment.port}`);
-    console.log(`[TRADING_BRAIN] API: ${API_PREFIX}`);
-    console.log('[TRADING_BRAIN] Health: /health');
-    console.log('[TRADING_BRAIN] Connector: INITIALIZED');
-    console.log(`[TRADING_BRAIN] Started: ${new Date().toISOString()}`);
+
+    console.log(
+      `[TRADING_BRAIN] Host: ${environment.host}`
+    );
+
+    console.log(
+      `[TRADING_BRAIN] Port: ${environment.port}`
+    );
+
+    console.log(
+      `[TRADING_BRAIN] API: ${API_PREFIX}`
+    );
+
+    console.log(
+      '[TRADING_BRAIN] Health: /health'
+    );
+
+    console.log(
+      '[TRADING_BRAIN] Dashboard authentication: INITIALIZED'
+    );
+
+    console.log(
+      '[TRADING_BRAIN] Dashboard services: INITIALIZED'
+    );
+
+    console.log(
+      '[TRADING_BRAIN] Connector: INITIALIZED'
+    );
+
+    console.log(
+      `[TRADING_BRAIN] Started: ${new Date().toISOString()}`
+    );
+
     console.log('===============================================');
     console.log('');
 
@@ -396,10 +889,15 @@ export async function startServer() {
     activeServices = null;
 
     console.error('');
+
     console.error('===============================================');
     console.error('  TRADING_BRAIN STARTUP FAILED');
     console.error('===============================================');
-    console.error(`[TRADING_BRAIN] ${error.message}`);
+
+    console.error(
+      `[TRADING_BRAIN] ${error.message}`
+    );
+
     console.error('===============================================');
 
     throw error;
@@ -433,7 +931,6 @@ export async function stopServer(signal = 'MANUAL') {
       httpServer = null;
     }
 
-    // Record the stopped state after the HTTP server closes.
     await databaseService.set(DB_PATHS.systemStatus, {
       application: APP_NAME,
       status: 'STOPPED',
