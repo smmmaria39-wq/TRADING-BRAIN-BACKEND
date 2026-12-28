@@ -1,0 +1,142 @@
+// ===============================================
+// File: src/brain/brain.state.js
+// Purpose: Tracks runtime state and last processed candle
+// ===============================================
+
+const VALID_STATES = [
+ 'STOPPED',
+ 'RUNNING',
+ 'PAUSED',
+ 'DEGRADED'
+];
+
+export class BrainState {
+ constructor() {
+  this.status = 'STOPPED';
+  this.enabled = false;
+  this.paused = false;
+  
+  this.pauseReason = null;
+  this.lastProcessedCandles = new Map();
+  
+  this.lastAnalysisAt = null;
+  this.lastError = null;
+  this.startedAt = null;
+  
+  this.analysisCycleCount = 0;
+ }
+ 
+ setStatus(status) {
+  if (!VALID_STATES.includes(status)) {
+   throw new Error(`Invalid brain status: ${status}`);
+  }
+  
+  this.status = status;
+  return this.getSnapshot();
+ }
+ 
+ start() {
+  this.enabled = true;
+  this.paused = false;
+  this.pauseReason = null;
+  this.status = 'RUNNING';
+  this.startedAt = new Date().toISOString();
+  
+  return this.getSnapshot();
+ }
+ 
+ pause(reason = 'Manual pause') {
+  this.paused = true;
+  this.pauseReason = reason;
+  this.status = 'PAUSED';
+  
+  return this.getSnapshot();
+ }
+ 
+ resume() {
+  if (!this.enabled) {
+   throw new Error('Brain must be enabled before resuming.');
+  }
+  
+  this.paused = false;
+  this.pauseReason = null;
+  this.status = 'RUNNING';
+  
+  return this.getSnapshot();
+ }
+ 
+ stop(reason = 'Manual stop') {
+  this.enabled = false;
+  this.paused = false;
+  this.pauseReason = reason;
+  this.status = 'STOPPED';
+  
+  return this.getSnapshot();
+ }
+ 
+ markCandleProcessed(symbol, timeframe, candleId) {
+  if (!symbol || !timeframe || !candleId) {
+   throw new Error('Symbol, timeframe and candle ID are required.');
+  }
+  
+  const key = `${symbol}:${timeframe}`;
+  
+  this.lastProcessedCandles.set(key, {
+   candleId,
+   processedAt: new Date().toISOString()
+  });
+  
+  return this.getLastProcessedCandle(symbol, timeframe);
+ }
+ 
+ getLastProcessedCandle(symbol, timeframe) {
+  return this.lastProcessedCandles.get(
+   `${symbol}:${timeframe}`
+  ) ?? null;
+ }
+ 
+ hasProcessedCandle(symbol, timeframe, candleId) {
+  const previous = this.getLastProcessedCandle(
+   symbol,
+   timeframe
+  );
+  
+  return previous?.candleId === candleId;
+ }
+ 
+ recordAnalysis() {
+  this.lastAnalysisAt = new Date().toISOString();
+  this.analysisCycleCount += 1;
+  this.lastError = null;
+  
+  return this.getSnapshot();
+ }
+ 
+ recordError(error) {
+  this.lastError = {
+   message: error?.message ?? 'Unknown analysis error',
+   code: error?.code ?? 'BRAIN_ERROR',
+   timestamp: new Date().toISOString()
+  };
+  
+  return this.getSnapshot();
+ }
+ 
+ getSnapshot() {
+  return {
+   status: this.status,
+   enabled: this.enabled,
+   paused: this.paused,
+   pauseReason: this.pauseReason,
+   startedAt: this.startedAt,
+   lastAnalysisAt: this.lastAnalysisAt,
+   lastError: this.lastError,
+   analysisCycleCount: this.analysisCycleCount,
+   lastProcessedCandles: Object.fromEntries(
+    this.lastProcessedCandles
+   )
+  };
+ }
+}
+
+export default BrainState;
