@@ -1,0 +1,27 @@
+
+{
+  "name": "trading-brain",
+  "version": "1.0.0",
+  "private": true,
+  "description": "PAPER-only market analysis, monitoring and virtual trading simulation backend.",
+  "type": "module",
+  "engines": {
+    "node": ">=22 <23",
+    "npm": ">=10"
+  },
+  "scripts": {
+    "start": "node --env-file-if-exists=.env server.js",
+    "start:production": "node server.js",
+    "test": "node --test",
+    "test:watch": "node --test --watch",
+    "check": "node --check server.js"
+  },
+  "dependencies": {
+    "compression": "^1.8.1",
+    "cookie-parser": "^1.4.7",
+    "cors": "^2.8.5",
+    "express": "^5.1.0",
+    "firebase-admin": "^13.5.0",
+    "helmet": "^8.1.0"
+  }
+}
