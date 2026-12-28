@@ -13,7 +13,7 @@ import cors from 'cors';
 import compression from 'compression';
 import cookieParser from 'cookie-parser';
 
-import { randomUUID } from 'node:crypto';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
 
@@ -32,6 +32,9 @@ import { marketDataRepository } from './src/database/market-data.repository.js';
 // Backend services
 import { ConnectorService } from './src/services/connector.service.js';
 import { HeartbeatService } from './src/services/heartbeat.service.js';
+import AuthenticationService, {
+  verifyDashboardPassword
+} from './src/services/authentication.service.js';
 
 // API middleware
 import {
@@ -53,6 +56,7 @@ import accountRoutes from './src/api/routes/account.routes.js';
 import analyticsRoutes from './src/api/routes/analytics.routes.js';
 import dashboardRoutes from './src/api/routes/dashboard.routes.js';
 import settingsRoutes from './src/api/routes/settings.routes.js';
+import authRoutes from './src/api/routes/auth.routes.js';
 
 const APP_NAME = environment.appName;
 const API_PREFIX = '/api/v1';
@@ -101,6 +105,28 @@ function initializeServices() {
     database: databaseService
   });
 
+  const authenticationService = new AuthenticationService({
+    sessionSecret: environment.dashboardSessionSecret,
+    sessionLifetimeMs: environment.dashboardSessionLifetimeMs,
+    connectorSecret: environment.connectorApiSecret,
+    dashboardCredentialVerifier: async ({ username, password } = {}) => {
+      const usernameMatches =
+        typeof username === 'string' &&
+        Buffer.from(username).length === Buffer.from(environment.dashboardUsername).length &&
+        timingSafeEqual(
+          Buffer.from(username),
+          Buffer.from(environment.dashboardUsername)
+        );
+
+      if (!usernameMatches) return null;
+      const passwordMatches = await verifyDashboardPassword(
+        password,
+        environment.dashboardPasswordHash
+      );
+      return passwordMatches ? environment.dashboardUsername : null;
+    }
+  });
+
   const connectorService = new ConnectorService({
     connectorRepository,
     marketDataRepository,
@@ -126,6 +152,7 @@ function initializeServices() {
 
   return Object.freeze({
     connector: connectorService,
+    authentication: authenticationService,
     market: marketService,
     heartbeat: heartbeatService
   });
@@ -142,6 +169,7 @@ export function createApp({ services = activeServices } = {}) {
 
   // Make initialized backend services available to controllers.
   app.locals.services = services || {};
+  app.locals.dashboardSessionLifetimeMs = environment.dashboardSessionLifetimeMs;
 
   // Request correlation ID.
   app.use((req, res, next) => {
@@ -240,6 +268,7 @@ export function createApp({ services = activeServices } = {}) {
   });
 
   // Versioned API routes.
+  app.use(`${API_PREFIX}/auth`, authRoutes);
   app.use(`${API_PREFIX}/health`, healthRoutes);
   app.use(`${API_PREFIX}/connector`, connectorRoutes);
   app.use(`${API_PREFIX}/market`, marketRoutes);
@@ -321,6 +350,7 @@ export async function startServer() {
     console.log('[TRADING_BRAIN] Market-data repository initialized.');
     console.log('[TRADING_BRAIN] Heartbeat service initialized.');
     console.log('[TRADING_BRAIN] Connector service initialized.');
+    console.log('[TRADING_BRAIN] Dashboard authentication service initialized.');
 
     // Step 3: Persist startup status.
     await recordStartup();
