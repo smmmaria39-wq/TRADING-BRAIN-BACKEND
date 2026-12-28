@@ -143,6 +143,14 @@ export function loadEnvironment(env = process.env) {
       env.DASHBOARD_PASSWORD_HASH || ''
     ).trim(),
 
+    dashboardSessionSecret: String(
+      env.DASHBOARD_SESSION_SECRET || ''
+    ).trim(),
+
+    dashboardSessionLifetimeMs: Number(
+      env.DASHBOARD_SESSION_LIFETIME_MS || 0
+    ),
+
     firebase: {
       projectId: String(
         env.FIREBASE_PROJECT_ID || ''
@@ -184,9 +192,26 @@ export function loadEnvironment(env = process.env) {
       'FIREBASE_PRIVATE_KEY',
       'CONNECTOR_API_SECRET',
       'DASHBOARD_USERNAME',
-      'DASHBOARD_PASSWORD_HASH'
+      'DASHBOARD_PASSWORD_HASH',
+      'DASHBOARD_SESSION_SECRET',
+      'DASHBOARD_SESSION_LIFETIME_MS'
     ]) {
       required(env, key);
+    }
+
+    if (config.dashboardSessionSecret.length < 32) {
+      throw new Error(
+        'DASHBOARD_SESSION_SECRET must contain at least 32 characters.'
+      );
+    }
+
+    if (
+      !Number.isSafeInteger(config.dashboardSessionLifetimeMs) ||
+      config.dashboardSessionLifetimeMs < 60000
+    ) {
+      throw new Error(
+        'DASHBOARD_SESSION_LIFETIME_MS must be an integer of at least 60000 milliseconds.'
+      );
     }
 
     if (!origins.length) {
