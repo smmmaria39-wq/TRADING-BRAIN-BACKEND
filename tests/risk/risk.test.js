@@ -1,0 +1,57 @@
+// ===============================================
+// File: tests/risk/risk.test.js
+// Purpose: Verify exposure, drawdown, stop-distance and fail-closed PAPER risk gates.
+// ===============================================
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { ExposureManager } from '../../src/risk/exposure.manager.js';
+import { DrawdownManager } from '../../src/risk/drawdown.manager.js';
+import { StopLossManager } from '../../src/risk/stop-loss.manager.js';
+import { SafetyGuard } from '../../src/risk/safety.guard.js';
+import { PositionLimits } from '../../src/risk/position.limits.js';
+import { RiskEngine } from '../../src/risk/risk.engine.js';
+
+const passGuard = { assertAllowed: async () => ({ allowed: true }) };
+
+test('exposure manager enforces portfolio and per-symbol caps', () => {
+  const manager = new ExposureManager({ maxPortfolioExposure: 100, maxSymbolExposure: 60 });
+  const positions = [{ status: 'OPEN', symbol: 'EURUSD', exposure: 40 }, { status: 'CLOSED', symbol: 'GBPUSD', exposure: 500 }];
+  assert.equal(manager.evaluate({ positions, symbol: 'EURUSD', proposedExposure: 15 }).allowed, true);
+  const blocked = manager.evaluate({ positions, symbol: 'EURUSD', proposedExposure: 25 });
+  assert.equal(blocked.allowed, false);
+  assert.ok(blocked.reasons.includes('SYMBOL_EXPOSURE_LIMIT'));
+});
+
+test('drawdown manager detects breach and invokes configured pause callback', async () => {
+  let paused = false;
+  const manager = new DrawdownManager({ maximumDrawdownFraction: 0.2, pause: async () => { paused = true; } });
+  assert.equal(manager.evaluate({ peakEquity: 1000, currentEquity: 850 }).breached, false);
+  const result = await manager.enforce({ peakEquity: 1000, currentEquity: 800 });
+  assert.equal(result.breached, true);
+  assert.equal(paused, true);
+});
+
+test('stop-loss manager validates direction and configured distance', () => {
+  const manager = new StopLossManager({ maximumStopDistance: 0.01 });
+  assert.equal(manager.validate({ direction: 'LONG', entryPrice: 1.1, stopLoss: 1.095 }).valid, true);
+  assert.ok(manager.validate({ direction: 'LONG', entryPrice: 1.1, stopLoss: 1.105 }).reasons.includes('STOP_ON_WRONG_SIDE'));
+  assert.ok(manager.validate({ direction: 'SHORT', entryPrice: 1.1, stopLoss: 1.2 }).reasons.includes('STOP_DISTANCE_OUT_OF_RANGE'));
+});
+
+test('safety guard fails closed when controls or readiness dependencies are unavailable', async () => {
+  const guard = new SafetyGuard({ mode: 'PAPER' });
+  const result = await guard.evaluate({});
+  assert.equal(result.allowed, false);
+  assert.ok(result.reasons.includes('CONTROLS_UNAVAILABLE'));
+  await assert.rejects(guard.assertAllowed({}), error => error.code === 'SAFETY_GATE_BLOCKED');
+});
+
+test('risk engine refuses non-PAPER mode and blocks invalid market data before sizing', async () => {
+  const deps = { safetyGuard: passGuard, lotSizeManager: { calculate: () => ({ allowed: true, size: 1 }) }, exposureManager: new ExposureManager({ maxPortfolioExposure: 100, maxSymbolExposure: 100 }), drawdownManager: new DrawdownManager({ maximumDrawdownFraction: 0.5, pause: async () => {} }), positionLimits: new PositionLimits({ maxOpenPositions: 5 }), stopLossManager: new StopLossManager({ maximumStopDistance: 0.1 }), dataQualityCheck: async () => false, exposureCalculator: async () => 10 };
+  assert.throws(() => new RiskEngine({ ...deps, mode: 'LIVE' }), /PAPER mode only/);
+  const engine = new RiskEngine(deps);
+  const result = await engine.evaluate({ candidate: { symbol: 'EURUSD', direction: 'BULLISH', entryPrice: 1.1, stopLoss: 1.09 }, account: { peakEquity: 1000, equity: 1000 }, marketData: {}, controls: { mode: 'PAPER' } });
+  assert.equal(result.allowed, false);
+  assert.equal(result.size, 0);
+  assert.ok(result.reasons.includes('DATA_QUALITY_FAILED'));
+});
