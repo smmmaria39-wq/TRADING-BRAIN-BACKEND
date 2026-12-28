@@ -1,14 +1,19 @@
 
 // ===============================================
 // File: src/config/environment.js
-// Purpose: Parse and validate environment configuration; fail fast on unsafe production settings.
+// Purpose:
+// Parse and validate environment configuration.
+// Normalize Firebase credentials safely.
+// Fail fast on invalid production settings.
 // ===============================================
 
 const required = (env, key) => {
   const value = env[key]?.trim();
 
   if (!value) {
-    throw new Error(`Missing required environment variable: ${key}`);
+    throw new Error(
+      `Missing required environment variable: ${key}`
+    );
   }
 
   return value;
@@ -19,6 +24,44 @@ const list = (value) =>
     .split(',')
     .map((item) => item.trim())
     .filter(Boolean);
+
+// ===============================================
+// FIREBASE PRIVATE KEY NORMALIZATION
+// ===============================================
+
+function normalizePrivateKey(value) {
+  if (!value) return '';
+
+  let key = String(value)
+    .replace(/^\uFEFF/, '')
+    .trim();
+
+  // Remove matching surrounding quotation marks.
+  if (
+    (key.startsWith('"') && key.endsWith('"')) ||
+    (key.startsWith("'") && key.endsWith("'"))
+  ) {
+    key = key.slice(1, -1).trim();
+  }
+
+  // Convert escaped line endings into real line endings.
+  key = key
+    .replace(/\\r\\n/g, '\n')
+    .replace(/\\n/g, '\n')
+    .replace(/\\r/g, '\n');
+
+  // Normalize Windows and legacy line endings.
+  key = key
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
+    .trim();
+
+  return key;
+}
+
+// ===============================================
+// ENVIRONMENT CONFIGURATION
+// ===============================================
 
 export function loadEnvironment(env = process.env) {
   const nodeEnv = String(env.NODE_ENV || 'development')
@@ -35,8 +78,9 @@ export function loadEnvironment(env = process.env) {
     );
   }
 
-  const timeframeList = list(env.DEFAULT_TIMEFRAMES || 'M5,M15')
-    .map((timeframe) => timeframe.toUpperCase());
+  const timeframeList = list(
+    env.DEFAULT_TIMEFRAMES || 'M5,M15'
+  ).map((timeframe) => timeframe.toUpperCase());
 
   if (
     !timeframeList.includes('M5') ||
@@ -75,16 +119,20 @@ export function loadEnvironment(env = process.env) {
     );
   }
 
-  // Convert escaped newline sequences from .env into real newlines.
-  // This supports Firebase private keys stored with \n characters.
-  const firebasePrivateKey = String(
-    env.FIREBASE_PRIVATE_KEY || ''
-  ).replace(/\\n/g, '\n');
+  // Normalize Firebase credentials.
+  const firebasePrivateKey = normalizePrivateKey(
+    env.FIREBASE_PRIVATE_KEY
+  );
 
   const config = {
-    appName: String(env.APP_NAME || 'TRADING_BRAIN').trim(),
+    appName: String(
+      env.APP_NAME || 'TRADING_BRAIN'
+    ).trim(),
+
     nodeEnv,
+
     port,
+
     host: '0.0.0.0',
 
     dashboardUsername: String(
@@ -118,9 +166,15 @@ export function loadEnvironment(env = process.env) {
     allowedOrigins: origins,
 
     defaultMode: mode,
+
     defaultTimeframes: timeframeList,
+
     logLevel
   };
+
+  // =============================================
+  // PRODUCTION VALIDATION
+  // =============================================
 
   if (nodeEnv === 'production') {
     for (const key of [
@@ -146,7 +200,24 @@ export function loadEnvironment(env = process.env) {
         'FIREBASE_DATABASE_URL must be a valid HTTPS Realtime Database URL in production.'
       );
     }
+
+    if (
+      !config.firebase.privateKey.includes(
+        '-----BEGIN PRIVATE KEY-----'
+      ) ||
+      !config.firebase.privateKey.includes(
+        '-----END PRIVATE KEY-----'
+      )
+    ) {
+      throw new Error(
+        'FIREBASE_PRIVATE_KEY must contain a valid PEM private key with BEGIN PRIVATE KEY and END PRIVATE KEY markers.'
+      );
+    }
   }
+
+  // =============================================
+  // FREEZE CONFIGURATION
+  // =============================================
 
   Object.freeze(config.firebase);
   Object.freeze(config.allowedOrigins);
@@ -155,5 +226,8 @@ export function loadEnvironment(env = process.env) {
   return Object.freeze(config);
 }
 
-// Load and validate the environment when this module is imported.
+// ===============================================
+// LOAD ENVIRONMENT
+// ===============================================
+
 export const environment = loadEnvironment();
