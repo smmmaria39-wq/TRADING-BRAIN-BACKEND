@@ -31,10 +31,13 @@ import { marketDataRepository } from './src/database/market-data.repository.js';
 import { decisionsRepository } from './src/database/decisions.repository.js';
 import { tradesRepository } from './src/database/trades.repository.js';
 import { analyticsRepository } from './src/database/analytics.repository.js';
+import { analysisRepository } from './src/database/analysis.repository.js';
 
 // Backend services
 import { ConnectorService } from './src/services/connector.service.js';
 import { HeartbeatService } from './src/services/heartbeat.service.js';
+import { MarketAnalysisService } from './src/services/market-analysis.service.js';
+import { notificationService } from './src/services/notification.service.js';
 import AuthenticationService, {
   verifyDashboardPassword
 } from './src/services/authentication.service.js';
@@ -205,10 +208,18 @@ function initializeServices() {
     }
   });
 
+  const analysisService = new MarketAnalysisService({
+    marketDataRepository,
+    analysisRepository,
+    decisionsRepository
+  });
+
   const connectorService = new ConnectorService({
     connectorRepository,
     marketDataRepository,
     heartbeatService,
+    analysisService,
+    notificationService,
     supportedInstruments: SUPPORTED_INSTRUMENTS,
     supportedTimeframes: SUPPORTED_TIMEFRAMES
   });
@@ -241,64 +252,125 @@ function initializeServices() {
         account,
         positions,
         performance,
-        notifications
+        notifications,
+        connectors,
+        decisions,
+        latestAnalyses
       ] = await Promise.all([
         databaseService.get(DB_PATHS.systemStatus),
         databaseService.get(DB_PATHS.controls),
         tradesRepository.getVirtualAccount(),
         tradesRepository.listPositions({ limit: 500 }),
         analyticsRepository.getPerformanceSummary(),
-        databaseService.get('notifications')
+        databaseService.get('notifications'),
+        connectorRepository.listConnectors(),
+        Promise.all(SUPPORTED_INSTRUMENTS.map(symbol =>
+          decisionsRepository.listDecisions(symbol, 500)
+        )),
+        Promise.all(SUPPORTED_INSTRUMENTS.flatMap(symbol => [
+          analysisRepository.getLatestAnalysis(symbol, 'M5'),
+          analysisRepository.getLatestAnalysis(symbol, 'M15')
+        ]))
       ]);
 
-      const positionList = Array.isArray(positions)
-        ? positions
-        : [];
+      const positionList = Array.isArray(positions) ? positions : [];
+      const decisionList = decisions.flat();
+      const openPositions = positionList.filter(item => item.status === 'OPEN').length;
+      const candidateCount = decisionList.filter(item =>
+        item.status === 'CANDIDATE' && item.active === true
+      ).length;
 
-      const notificationList = Object.values(
-        notifications || {}
-      )
+      const connectorStates = await Promise.all(connectors.map(async item => {
+        const health = await heartbeatService.inspect(item.connectorId);
+        return {
+          ...item,
+          online: health.online,
+          heartbeatAgeMs: health.ageMs,
+          status: health.online ? 'CONNECTED' : 'DISCONNECTED'
+        };
+      }));
+
+      connectorStates.sort((a, b) =>
+        String(b.lastHeartbeatAt || '').localeCompare(String(a.lastHeartbeatAt || ''))
+      );
+
+      const primaryConnector = connectorStates[0] || null;
+      const notificationList = Object.values(notifications || {})
         .filter(item => item && typeof item === 'object')
-        .sort((a, b) =>
-          String(b.createdAt || b.timestamp || '')
-            .localeCompare(
-              String(a.createdAt || a.timestamp || '')
-            )
-        )
-        .slice(0, 20);
+        .sort((a, b) => String(b.createdAt || b.timestamp || '')
+          .localeCompare(String(a.createdAt || a.timestamp || '')))
+        .slice(0, 50);
+
+      const analysisTimes = latestAnalyses
+        .filter(Boolean)
+        .map(item => item.evaluatedAt)
+        .filter(Boolean)
+        .sort();
+      const lastAnalysisAt = analysisTimes.at(-1) || null;
+
+      const backendStatus = systemStatus?.status || 'RUNNING';
+      const connectorStatus = primaryConnector?.status || 'UNKNOWN';
 
       return {
         mode: 'PAPER',
-
-        status: systemStatus?.status || 'INITIALIZING',
-
+        status: backendStatus,
+        system: {
+          status: backendStatus,
+          mode: 'PAPER',
+          lastAnalysisAt
+        },
         systemStatus: systemStatus || null,
-
+        connector: primaryConnector ? {
+          status: connectorStatus,
+          connectorId: primaryConnector.connectorId,
+          version: primaryConnector.version || null,
+          terminalStatus: primaryConnector.terminalStatus || null,
+          lastHeartbeatAt: primaryConnector.lastHeartbeatAt || null,
+          heartbeatAgeMs: primaryConnector.heartbeatAgeMs,
+          online: primaryConnector.online
+        } : {
+          status: 'UNKNOWN',
+          connectorId: null,
+          online: false,
+          lastHeartbeatAt: null
+        },
+        connectors: connectorStates,
+        connectorStatus,
+        metrics: {
+          candidates: candidateCount,
+          openPositions,
+          totalDecisions: decisionList.length
+        },
+        candidateCount,
+        openPositions,
+        lastAnalysisAt,
         controls: {
           enabled: controls?.enabled === true,
           paused: controls?.paused === true,
           pauseReason: controls?.pauseReason || null,
           emergencyStop: controls?.emergencyStop === true
         },
-
         account: account || null,
-
         positions: {
           total: positionList.length,
-          open: positionList.filter(
-            item => item.status === 'OPEN'
-          ).length,
-          closed: positionList.filter(
-            item => item.status === 'CLOSED'
-          ).length
+          open: openPositions,
+          closed: positionList.filter(item => item.status === 'CLOSED').length
         },
-
         performance: performance || null,
-
         recentActivity: notificationList,
-
+        notifications: notificationList,
         timestamp: new Date().toISOString()
       };
+    }
+  });
+
+  // -----------------------------------------------
+  // Descriptive market analysis service
+  // -----------------------------------------------
+
+  const analysisApiService = Object.freeze({
+    async getSymbolAnalysis({ params = {}, query = {} } = {}) {
+      return analysisService.getSymbolAnalysis({ params, query });
     }
   });
 
@@ -391,22 +463,75 @@ function initializeServices() {
 
   const analyticsService = Object.freeze({
     async getAnalytics({ query = {} } = {}) {
-      const summary =
-        await analyticsRepository.getPerformanceSummary();
+      const requestedSymbol = query.symbol && query.symbol !== 'all'
+        ? String(query.symbol).toUpperCase()
+        : null;
+      const period = String(query.period || '30d').toLowerCase();
+      const periodDays = ({ '7d': 7, '30d': 30, '90d': 90 })[period] || 30;
+      const cutoff = Date.now() - periodDays * 24 * 60 * 60 * 1000;
 
-      let aggregate = null;
+      const allPositions = await tradesRepository.listPositions({ limit: 5000 });
+      const completed = allPositions.filter(item => {
+        if (!['CLOSED', 'COMPLETED'].includes(item.status)) return false;
+        if (requestedSymbol && String(item.symbol).toUpperCase() !== requestedSymbol) return false;
+        const at = Date.parse(item.closedAt || item.updatedAt || item.createdAt || '');
+        return Number.isFinite(at) && at >= cutoff;
+      }).sort((a, b) => Date.parse(a.closedAt || a.updatedAt || a.createdAt) - Date.parse(b.closedAt || b.updatedAt || b.createdAt));
 
-      if (query.period && query.key) {
-        aggregate = await analyticsRepository.getAggregate(
-          String(query.period),
-          String(query.key)
-        );
-      }
+      const pnls = completed.map(item => Number(item.realizedPnl ?? item.pnl ?? 0));
+      const wins = pnls.filter(value => value > 0);
+      const losses = pnls.filter(value => value < 0);
+      const sum = values => values.reduce((total, value) => total + value, 0);
+      const netPnl = sum(pnls);
+      const grossProfit = sum(wins);
+      const grossLoss = Math.abs(sum(losses));
+
+      const summary = {
+        mode: 'PAPER',
+        totalTrades: completed.length,
+        completedTrades: completed.length,
+        wins: wins.length,
+        losses: losses.length,
+        winRate: completed.length ? wins.length / completed.length * 100 : null,
+        netPnl,
+        realizedPnl: netPnl,
+        averagePnl: completed.length ? netPnl / completed.length : null,
+        profitFactor: grossLoss > 0 ? grossProfit / grossLoss : (grossProfit > 0 ? null : 0),
+        maxDrawdownPercent: null,
+        currency: 'USD'
+      };
+
+      let runningPnl = 0;
+      const equityCurve = completed.map(item => {
+        runningPnl += Number(item.realizedPnl ?? item.pnl ?? 0);
+        return {
+          time: item.closedAt || item.updatedAt || item.createdAt,
+          value: runningPnl
+        };
+      });
+
+      const symbols = requestedSymbol ? [requestedSymbol] : SUPPORTED_INSTRUMENTS;
+      const bySymbol = symbols.map(symbol => {
+        const rows = completed.filter(item => String(item.symbol).toUpperCase() === symbol);
+        const values = rows.map(item => Number(item.realizedPnl ?? item.pnl ?? 0));
+        const symbolWins = values.filter(value => value > 0).length;
+        return {
+          symbol,
+          trades: rows.length,
+          netPnl: sum(values),
+          winRate: rows.length ? symbolWins / rows.length * 100 : null
+        };
+      });
 
       return {
         mode: 'PAPER',
-        summary: summary || null,
-        aggregate,
+        period,
+        summary,
+        equityCurve,
+        series: equityCurve,
+        bySymbol,
+        symbolBreakdown: bySymbol,
+        aggregate: null,
         timestamp: new Date().toISOString()
       };
     }
@@ -482,6 +607,7 @@ function initializeServices() {
     heartbeat: heartbeatService,
 
     dashboard: dashboardService,
+    analysis: analysisApiService,
     account: accountService,
     decisions: decisionsService,
     trades: tradesService,
