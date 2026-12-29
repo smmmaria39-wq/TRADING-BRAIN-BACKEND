@@ -120,7 +120,9 @@ export class ConnectorService {
     marketDataRepository,
     heartbeatService,
     supportedInstruments,
-    supportedTimeframes
+    supportedTimeframes,
+    analysisService = null,
+    notificationService = null
   } = {}) {
     if (
       !connectorRepository ||
@@ -137,6 +139,8 @@ export class ConnectorService {
 
     // Keep the service reference separate from the heartbeat() method.
     this.heartbeatService = heartbeatService;
+    this.analysisService = analysisService;
+    this.notifications = notificationService;
 
     this.symbols = new Set(
       (supportedInstruments || []).map(value =>
@@ -204,6 +208,12 @@ export class ConnectorService {
     };
 
     await this.connectors.saveConnector(id, record);
+
+    if (!existing && this.notifications?.connectorRegistered) {
+      await this.notifications.connectorRegistered(id).catch(error => {
+        console.error('[TRADING_BRAIN] Connector notification failed:', error.message);
+      });
+    }
 
     return {
       registered: true,
@@ -311,12 +321,32 @@ export class ConnectorService {
       normalized
     );
 
+    let analysisResult = null;
+    if (this.analysisService?.processSymbol) {
+      try {
+        analysisResult = await this.analysisService.processSymbol(normalizedSymbol);
+        if (normalizedTimeframe === 'M5' && analysisResult?.status === 'COMPLETED' && this.notifications?.analysisCompleted) {
+          await this.notifications.analysisCompleted(normalizedSymbol, {
+            decisionId: analysisResult.decisionId
+          }).catch(notificationError => {
+            console.error('[TRADING_BRAIN] Analysis notification failed:', notificationError.message);
+          });
+        }
+      } catch (error) {
+        console.error(
+          `[TRADING_BRAIN] Market analysis failed for ${normalizedSymbol}:`,
+          error.message
+        );
+      }
+    }
+
     return {
       connectorId: id,
       symbol: normalizedSymbol,
       timeframe: normalizedTimeframe,
       accepted,
       latestCandle: normalized.at(-1),
+      analysis: analysisResult,
       receivedAt: new Date(now).toISOString()
     };
   }
