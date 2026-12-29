@@ -48,6 +48,14 @@ export const connectorRepository = Object.freeze({
     return databaseService.get(paths.connector(id));
   },
 
+  async listConnectors() {
+    const value = await databaseService.get('connector');
+    return Object.values(value || {})
+      .filter(item => item && typeof item === 'object')
+      .sort((a, b) => String(b.lastHeartbeatAt || b.updatedAt || '')
+        .localeCompare(String(a.lastHeartbeatAt || a.updatedAt || '')));
+  },
+
   async updateConnector(connectorId, updates) {
     const id = validateConnectorId(connectorId);
 
