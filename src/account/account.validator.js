@@ -38,8 +38,8 @@ export function validateAccount(account) {
   errors.push('Invalid accountId.');
  }
  
- if (typeof account.currency !== 'string' || !account.currency.trim()) {
-  errors.push('Invalid account currency.');
+ if (typeof account.currency !== 'string' || !/^[A-Z]{3}$/.test(account.currency)) {
+  errors.push('Account currency must be a three-letter uppercase currency code.');
  }
  
  const numericFields = [
@@ -114,6 +114,16 @@ export function validateAccount(account) {
  };
 }
 
+export function validateInstrumentMetadata(metadata) {
+ const errors = [];
+ if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) return { valid: false, errors: ['Instrument metadata is required.'] };
+ for (const field of ['tickSize', 'tickValuePerLot']) {
+  if (metadata[field] !== undefined && (!Number.isFinite(metadata[field]) || metadata[field] <= 0)) errors.push(`${field} must be a positive finite number.`);
+ }
+ if ((metadata.tickSize === undefined) !== (metadata.tickValuePerLot === undefined)) errors.push('tickSize and tickValuePerLot must be supplied together.');
+ return { valid: errors.length === 0, errors };
+}
+
 export function assertValidAccount(account) {
  const result = validateAccount(account);
  
@@ -164,5 +174,6 @@ export function validateAccountMetadata(metadata) {
 export default {
  validateAccount,
  assertValidAccount,
- validateAccountMetadata
+ validateAccountMetadata,
+ validateInstrumentMetadata
 };

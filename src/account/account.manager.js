@@ -141,6 +141,7 @@ export class AccountManager {
  async updateOpenPositions(positions) {
   this.ensureInitialized();
   
+  const previousAccount = structuredClone(this.account);
   const equity = this.equityMonitor.replacePositions(positions);
   
   const nextAccount = {
@@ -152,9 +153,11 @@ export class AccountManager {
   
   assertValidAccount(nextAccount);
   
-  await this.persist(nextAccount);
+  try { await this.persist(nextAccount); }
+  catch (error) { this.account = previousAccount; this.equityMonitor.initialize(previousAccount); throw error; }
   
   this.account = nextAccount;
+  this.balanceMonitor.initialize(this.account);
   
   return this.getSnapshot();
  }

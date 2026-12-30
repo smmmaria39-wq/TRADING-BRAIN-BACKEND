@@ -73,10 +73,8 @@ export class EquityMonitor {
     throw new Error('Invalid virtual position supplied.');
    }
    
-   nextPositions.set(
-    position.positionId,
-    position.unrealizedPnl
-   );
+   if (nextPositions.has(position.positionId)) throw new Error('Duplicate virtual position ID supplied.');
+   nextPositions.set(position.positionId, position.unrealizedPnl);
   }
   
   this.openPositions = nextPositions;

@@ -34,6 +34,7 @@ export class BalanceMonitor {
   }
   
   const nextBalance = this.account.balance + amount;
+  if (!Number.isFinite(nextBalance)) throw new Error('Realized P&L would produce an invalid virtual balance.');
   
   if (nextBalance < -EPSILON) {
    throw new Error('Insufficient virtual balance.');
