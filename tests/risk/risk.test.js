@@ -10,6 +10,7 @@ import { StopLossManager } from '../../src/risk/stop-loss.manager.js';
 import { SafetyGuard } from '../../src/risk/safety.guard.js';
 import { PositionLimits } from '../../src/risk/position.limits.js';
 import { RiskEngine } from '../../src/risk/risk.engine.js';
+import { LotSizeManager } from '../../src/risk/lot-size.manager.js';
 
 const passGuard = { assertAllowed: async () => ({ allowed: true }) };
 
@@ -54,4 +55,21 @@ test('risk engine refuses non-PAPER mode and blocks invalid market data before s
   assert.equal(result.allowed, false);
   assert.equal(result.size, 0);
   assert.ok(result.reasons.includes('DATA_QUALITY_FAILED'));
+});
+
+
+test('10 USD virtual account rejects a minimum size that exceeds its risk budget', () => {
+  const sizing = new LotSizeManager({ riskFraction: 0.01, unitsPerLot: 100000, minimumSize: 0.01, maximumSize: 10, sizeStep: 0.01 });
+  const result = sizing.calculate({ virtualEquity: 10, entryPrice: 1.1, stopLoss: 1.09 });
+  assert.equal(result.allowed, false);
+  assert.equal(result.size, 0);
+  assert.equal(result.reason, 'MINIMUM_SIZE_EXCEEDS_RISK_BUDGET');
+});
+
+test('sizing does not increase volume when equity rises if the configured risk budget and stop loss constrain it', () => {
+  const sizing = new LotSizeManager({ riskFraction: 0.01, unitsPerLot: 100000, minimumSize: 0.01, maximumSize: 1, sizeStep: 0.01 });
+  const small = sizing.calculate({ virtualEquity: 100, entryPrice: 1.1, stopLoss: 1.09 });
+  const larger = sizing.calculate({ virtualEquity: 200, entryPrice: 1.1, stopLoss: 1.09 });
+  assert.equal(small.allowed, false);
+  assert.equal(larger.allowed, false);
 });
