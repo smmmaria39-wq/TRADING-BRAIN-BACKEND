@@ -403,6 +403,21 @@ function initializeServices() {
   // -----------------------------------------------
 
   const decisionsService = Object.freeze({
+    async getPendingDecisions({ connectorId, symbol = null, limit = 50 } = {}) {
+      const symbols = symbol ? [String(symbol).toUpperCase()] : SUPPORTED_INSTRUMENTS;
+      if (symbols.some(item => !SUPPORTED_INSTRUMENTS.includes(item))) {
+        throw Object.assign(new Error('Unsupported decision symbol.'), { status: 400, code: 'UNSUPPORTED_SYMBOL' });
+      }
+      return decisionsRepository.listPendingDecisions({ symbols, connectorId, limit });
+    },
+
+    async acknowledgeDecision({ connectorId, symbol, decisionId, status = 'RECEIVED' } = {}) {
+      if (!SUPPORTED_INSTRUMENTS.includes(String(symbol || '').toUpperCase())) {
+        throw Object.assign(new Error('Unsupported decision symbol.'), { status: 400, code: 'UNSUPPORTED_SYMBOL' });
+      }
+      return decisionsRepository.acknowledgeDecision({ connectorId, symbol, decisionId, status });
+    },
+
     async listDecisions({ query = {} } = {}) {
       const limit = Math.min(
         Math.max(Number(query.limit) || 100, 1),
