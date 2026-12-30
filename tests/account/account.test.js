@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import { validateAccount } from '../../src/account/account.validator.js';
 import { BalanceMonitor } from '../../src/account/balance.monitor.js';
 import { EquityMonitor } from '../../src/account/equity.monitor.js';
+import { AccountManager } from '../../src/account/account.manager.js';
 
 const accountFixture = () => {
   const now = new Date().toISOString();
@@ -42,4 +43,20 @@ test('equity monitor aggregates open-position unrealized P&L', () => {
   assert.equal(result.equity, 985);
   assert.equal(result.openPositionsCount, 2);
   assert.throws(() => monitor.replacePositions([{ positionId: 'bad', unrealizedPnl: '5' }]), /Invalid virtual position/);
+});
+
+
+test('account manager initializes and persists a separate 10 USD virtual account', async () => {
+  let stored = null;
+  const repository = {
+    async getVirtualAccount() { return stored; },
+    async createVirtualAccount(account) { stored = structuredClone(account); },
+    async saveVirtualAccount(account) { stored = structuredClone(account); }
+  };
+  const manager = new AccountManager({ repository, initialBalance: 10, currency: 'USD' });
+  const account = await manager.initialize();
+  assert.equal(account.mode, 'PAPER');
+  assert.equal(account.balance, 10);
+  assert.equal(account.equity, 10);
+  assert.equal(stored.accountId, 'virtual');
 });
