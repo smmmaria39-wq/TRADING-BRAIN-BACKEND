@@ -11,7 +11,7 @@ import { VirtualAccount } from '../../src/simulation/virtual-account.js';
 
 const positionStore = () => {
   const rows = new Map();
-  return { async savePosition(id, value) { rows.set(id, structuredClone(value)); }, async getPosition(id) { return structuredClone(rows.get(id) ?? null); }, async listPositions() { return [...rows.values()].map(structuredClone); } };
+  return { async savePosition(id, value) { rows.set(id, structuredClone(value)); }, async getPosition(id) { return structuredClone(rows.get(id) ?? null); }, async listPositions() { return [...rows.values()].map(value => structuredClone(value)); } };
 };
 
 test('simulated execution applies explicitly supplied spread and slippage assumptions', () => {
@@ -56,4 +56,17 @@ test('virtual account restores saved state and maintains realized and unrealized
   assert.equal(account.snapshot().equity, 520);
   const recovered = new VirtualAccount({ initialBalance: 500, repository });
   assert.equal((await recovered.initialize()).equity, 520);
+});
+
+
+test('position manager supports multiple independently persisted virtual positions', async () => {
+  const repository = positionStore();
+  let next = 0;
+  const manager = new PositionManager({ repository, idFactory: () => `paper-multi-${++next}` });
+  const first = await manager.open({ symbol: 'EURUSD', direction: 'LONG', size: 0.01, entryPrice: 1.1, stopLoss: 1.09 });
+  const second = await manager.open({ symbol: 'GBPUSD', direction: 'SHORT', size: 0.01, entryPrice: 1.27, stopLoss: 1.28 });
+  const positions = await manager.list();
+  assert.equal(positions.length, 2);
+  assert.deepEqual(new Set(positions.map(p => p.positionId)), new Set([first.positionId, second.positionId]));
+  assert.ok(positions.every(p => p.mode === 'PAPER' && p.status === 'OPEN'));
 });
