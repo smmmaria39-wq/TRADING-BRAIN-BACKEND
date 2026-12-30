@@ -1043,6 +1043,7 @@ export async function stopServer(signal = 'MANUAL') {
   );
 
   try {
+    // Stop accepting requests and close active HTTP connections before marking shutdown.
     if (httpServer) {
       await new Promise((resolveClose, rejectClose) => {
         httpServer.close(error => {
