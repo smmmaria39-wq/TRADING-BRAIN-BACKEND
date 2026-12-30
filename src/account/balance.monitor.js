@@ -28,6 +28,7 @@ export class BalanceMonitor {
  
  applyRealizedPnl(amount, metadata = {}) {
   this.ensureInitialized();
+  if (metadata.mode && metadata.mode !== 'PAPER') throw new Error('Only PAPER ledger transactions are accepted.');
   
   if (typeof amount !== 'number' || !Number.isFinite(amount)) {
    throw new Error('Realized P&L must be a finite number.');

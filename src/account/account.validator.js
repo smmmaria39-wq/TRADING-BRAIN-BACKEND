@@ -118,7 +118,7 @@ export function validateInstrumentMetadata(metadata) {
  const errors = [];
  if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) return { valid: false, errors: ['Instrument metadata is required.'] };
  for (const field of ['tickSize', 'tickValuePerLot']) {
-  if (metadata[field] !== undefined && (!Number.isFinite(metadata[field]) || metadata[field] <= 0)) errors.push(`${field} must be a positive finite number.`);
+  if (metadata[field] !== undefined && (typeof metadata[field] !== 'number' || !Number.isFinite(metadata[field]) || metadata[field] <= 0)) errors.push(`${field} must be a positive finite number.`);
  }
  if ((metadata.tickSize === undefined) !== (metadata.tickValuePerLot === undefined)) errors.push('tickSize and tickValuePerLot must be supplied together.');
  return { valid: errors.length === 0, errors };

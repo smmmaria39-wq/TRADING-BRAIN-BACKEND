@@ -124,6 +124,7 @@ export class AccountManager {
    await this.persist(nextAccount);
   } catch (error) {
    this.balanceMonitor.initialize(this.account);
+   this.equityMonitor.initialize(this.account);
    throw error;
   }
   

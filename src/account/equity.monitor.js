@@ -65,6 +65,7 @@ export class EquityMonitor {
   for (const position of positions) {
    if (
     !position ||
+    (position.mode && position.mode !== 'PAPER') ||
     typeof position.positionId !== 'string' ||
     !position.positionId.trim() ||
     typeof position.unrealizedPnl !== 'number' ||
