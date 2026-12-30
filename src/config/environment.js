@@ -11,9 +11,7 @@ const required = (env, key) => {
   const value = env[key]?.trim();
 
   if (!value) {
-    throw new Error(
-      `Missing required environment variable: ${key}`
-    );
+    throw new Error(`Missing required environment variable: ${key}`);
   }
 
   return value;
@@ -36,7 +34,6 @@ function normalizePrivateKey(value) {
     .replace(/^\uFEFF/, '')
     .trim();
 
-  // Remove matching surrounding quotation marks.
   if (
     (key.startsWith('"') && key.endsWith('"')) ||
     (key.startsWith("'") && key.endsWith("'"))
@@ -44,19 +41,13 @@ function normalizePrivateKey(value) {
     key = key.slice(1, -1).trim();
   }
 
-  // Convert escaped line endings into real line endings.
-  key = key
+  return key
     .replace(/\\r\\n/g, '\n')
     .replace(/\\n/g, '\n')
-    .replace(/\\r/g, '\n');
-
-  // Normalize Windows and legacy line endings.
-  key = key
+    .replace(/\\r/g, '\n')
     .replace(/\r\n/g, '\n')
     .replace(/\r/g, '\n')
     .trim();
-
-  return key;
 }
 
 // ===============================================
@@ -101,11 +92,7 @@ export function loadEnvironment(env = process.env) {
 
   const port = Number(env.PORT || 8080);
 
-  if (
-    !Number.isInteger(port) ||
-    port < 1 ||
-    port > 65535
-  ) {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new Error('PORT must be a valid TCP port.');
   }
 
@@ -119,7 +106,6 @@ export function loadEnvironment(env = process.env) {
     );
   }
 
-  // Normalize Firebase credentials.
   const firebasePrivateKey = normalizePrivateKey(
     env.FIREBASE_PRIVATE_KEY
   );
@@ -130,9 +116,7 @@ export function loadEnvironment(env = process.env) {
     ).trim(),
 
     nodeEnv,
-
     port,
-
     host: '0.0.0.0',
 
     dashboardUsername: String(
@@ -172,12 +156,17 @@ export function loadEnvironment(env = process.env) {
     ).trim(),
 
     allowedOrigins: origins,
-
     defaultMode: mode,
-
     defaultTimeframes: timeframeList,
+    logLevel,
 
-    logLevel
+    // Explicit PAPER-only maximum stop distances.
+    // Values are price distances, not pips or percentages.
+    maximumStopDistanceByInstrument: {
+      EURUSD: Number(env.PAPER_MAX_STOP_DISTANCE_EURUSD || 0),
+      GBPUSD: Number(env.PAPER_MAX_STOP_DISTANCE_GBPUSD || 0),
+      XAUUSD: Number(env.PAPER_MAX_STOP_DISTANCE_XAUUSD || 0)
+    }
   };
 
   // =============================================
@@ -235,18 +224,15 @@ export function loadEnvironment(env = process.env) {
       )
     ) {
       throw new Error(
-        'FIREBASE_PRIVATE_KEY must contain a valid PEM private key with BEGIN PRIVATE KEY and END PRIVATE KEY markers.'
+        'FIREBASE_PRIVATE_KEY must contain valid PEM markers.'
       );
     }
   }
 
-  // =============================================
-  // FREEZE CONFIGURATION
-  // =============================================
-
   Object.freeze(config.firebase);
   Object.freeze(config.allowedOrigins);
   Object.freeze(config.defaultTimeframes);
+  Object.freeze(config.maximumStopDistanceByInstrument);
 
   return Object.freeze(config);
 }
