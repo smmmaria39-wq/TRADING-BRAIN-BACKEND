@@ -1,15 +1,5 @@
-// ===============================================
-// File: src/api/controllers/trades.controller.js
-// Purpose: Handle trades API requests and delegate business logic to backend services.
-// ===============================================
-import { getServices } from '../middleware/authentication.js';
-import { randomUUID } from 'node:crypto';
-
-export async function listTrades(req,res) {
-  const service=getServices(req).trades;
-  if(!service?.listTrades) throw Object.assign(new Error('trades.listTrades service operation is not configured.'),{status:503,code:'SERVICE_OPERATION_UNAVAILABLE'});
-  const data=await service.listTrades({params:req.params,query:req.query,body:req.body,identity:req.auth??null,requestId:req.id??req.headers['x-request-id']??randomUUID()});
-  return res.status(200).json({success:true,data});
-}
-
+// Dashboard endpoint for PAPER virtual positions and completed virtual trades.
+import {getServices} from '../middleware/authentication.js';
+import {randomUUID} from 'node:crypto';
+export async function listTrades(req,res){const service=getServices(req).trades;if(typeof service?.listTrades!=='function')throw Object.assign(new Error('trades.listTrades service operation is not configured.'),{status:503,code:'SERVICE_OPERATION_UNAVAILABLE'});const limit=Number(req.query.limit??200);if(!Number.isInteger(limit)||limit<1||limit>500)throw Object.assign(new Error('limit must be between 1 and 500.'),{status:400,code:'INVALID_LIMIT'});const data=await service.listTrades({params:req.params,query:{...req.query,limit},identity:req.auth??null,requestId:req.id??req.headers['x-request-id']??randomUUID()});const rows=Array.isArray(data)?data:[];if(rows.some(row=>row.mode&&row.mode!=='PAPER'))throw Object.assign(new Error('Non-PAPER trade data rejected.'),{status:500,code:'TRADE_MODE_MISMATCH'});return res.status(200).json({success:true,data:rows,mode:'PAPER',count:rows.length});}
 export default {listTrades};
