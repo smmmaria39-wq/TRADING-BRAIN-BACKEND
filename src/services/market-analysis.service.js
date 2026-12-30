@@ -188,7 +188,8 @@ export class MarketAnalysisService {
       mode: 'PAPER'
     };
 
-    await this.decisions.saveDecision(decision);
+    const existing = await this.decisions.getDecision?.(symbol, decisionId);
+    if (!existing) await this.decisions.saveDecision(decision);
 
     return {
       status: 'COMPLETED',

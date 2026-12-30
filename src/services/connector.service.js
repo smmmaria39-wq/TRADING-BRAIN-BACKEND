@@ -322,6 +322,7 @@ export class ConnectorService {
     );
 
     let analysisResult = null;
+    let analysisError = null;
     if (this.analysisService?.processSymbol) {
       try {
         analysisResult = await this.analysisService.processSymbol(normalizedSymbol);
@@ -333,10 +334,8 @@ export class ConnectorService {
           });
         }
       } catch (error) {
-        console.error(
-          `[TRADING_BRAIN] Market analysis failed for ${normalizedSymbol}:`,
-          error.message
-        );
+        analysisError = { message: error.message, code: error.code || 'ANALYSIS_PROCESSING_FAILED' };
+        console.error(`[TRADING_BRAIN] Market analysis failed for ${normalizedSymbol}:`, error.message);
       }
     }
 
@@ -347,6 +346,7 @@ export class ConnectorService {
       accepted,
       latestCandle: normalized.at(-1),
       analysis: analysisResult,
+      analysisError,
       receivedAt: new Date(now).toISOString()
     };
   }
