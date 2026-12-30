@@ -20,11 +20,11 @@ export class RiskEngine {
     const limits=this.positionLimits.evaluate({positions,symbol:candidate.symbol,activeCandidates});
     if (!limits.allowed) reasons.push(...limits.reasons);
     let drawdown;
-    try { drawdown=this.drawdownManager.evaluate({peakEquity:Number(account.peakEquity),currentEquity:Number(account.equity)}); if(drawdown.breached) { reasons.push('DRAWDOWN_LIMIT'); await this.drawdownManager.enforce({peakEquity:Number(account.peakEquity),currentEquity:Number(account.equity)}); } }
+    try { drawdown=this.drawdownManager.evaluate({peakEquity:Number(account.peakEquity ?? account.equity),currentEquity:Number(account.equity),dailyStartingEquity:account.dailyStartingEquity,dailyRealizedPnl:account.dailyRealizedPnl ?? 0}); if(drawdown.breached) reasons.push('DRAWDOWN_LIMIT'); if(drawdown.dailyLossBreached) reasons.push('DAILY_LOSS_LIMIT'); if(drawdown.breached || drawdown.dailyLossBreached) await this.drawdownManager.enforce({peakEquity:Number(account.peakEquity ?? account.equity),currentEquity:Number(account.equity),dailyStartingEquity:account.dailyStartingEquity,dailyRealizedPnl:account.dailyRealizedPnl ?? 0}); }
     catch { reasons.push('INVALID_ACCOUNT_EQUITY'); }
     let sizing={allowed:false,size:0,reason:'NOT_CALCULATED'};
     if (!reasons.length) {
-      sizing=this.sizeManager.calculate({virtualEquity:Number(account.equity),entryPrice:Number(candidate.entryPrice),stopLoss:Number(candidate.stopLoss)});
+      sizing=this.sizeManager.calculate({virtualEquity:Number(account.equity),entryPrice:Number(candidate.entryPrice),stopLoss:Number(candidate.stopLoss),instrument:marketData?.instrument ?? marketData?.metadata ?? {}});
       if (!sizing.allowed) reasons.push(sizing.reason || 'POSITION_SIZE_REJECTED');
     }
     let exposure;
@@ -34,7 +34,7 @@ export class RiskEngine {
       if (!exposureCheck.allowed) reasons.push(...exposureCheck.reasons);
     }
     if (controls && (controls.mode && controls.mode !== 'PAPER')) reasons.push('UNSUPPORTED_MODE');
-    return {allowed:reasons.length===0,mode:'PAPER',size:reasons.length?0:sizing.size,exposure:reasons.length?null:exposure,stop,limits,drawdown,sizing,reasons};
+    return {allowed:reasons.length===0,status:reasons.length===0?'APPROVED':'NO_TRADE',mode:'PAPER',size:reasons.length?0:sizing.size,exposure:reasons.length?null:exposure,stop,limits,drawdown,sizing,reasons};
   }
 }
 export default RiskEngine;
