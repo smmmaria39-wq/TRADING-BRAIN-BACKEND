@@ -323,7 +323,7 @@ export class ConnectorService {
 
     let analysisResult = null;
     let analysisError = null;
-    if (this.analysisService?.processSymbol) {
+    if (normalizedTimeframe === 'M5' && this.analysisService?.processSymbol) {
       try {
         analysisResult = await this.analysisService.processSymbol(normalizedSymbol);
         if (normalizedTimeframe === 'M5' && analysisResult?.status === 'COMPLETED' && this.notifications?.analysisCompleted) {

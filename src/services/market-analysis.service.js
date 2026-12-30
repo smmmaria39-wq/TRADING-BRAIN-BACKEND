@@ -85,7 +85,7 @@ function analyzeSeries(symbol, timeframe, candles) {
 }
 
 export class MarketAnalysisService {
-  constructor({ marketDataRepository, analysisRepository, decisionsRepository } = {}) {
+  constructor({ marketDataRepository, analysisRepository, decisionsRepository, brainEngine = null } = {}) {
     if (!marketDataRepository || !analysisRepository || !decisionsRepository) {
       throw new TypeError('Market data, analysis and decisions repositories are required.');
     }
@@ -93,6 +93,7 @@ export class MarketAnalysisService {
     this.market = marketDataRepository;
     this.analysis = analysisRepository;
     this.decisions = decisionsRepository;
+    this.brain = brainEngine;
     this.inFlight = new Map();
   }
 
@@ -162,7 +163,14 @@ export class MarketAnalysisService {
       .update([symbol, m5Analysis.candleId, m15Analysis.candleId].join(':'))
       .digest('hex');
 
-    const decision = {
+    // A BrainEngine may be injected by the application composition root.
+    // Do not label descriptive indicators as a trading decision.
+    let brainResult = null;
+    if (this.brain && typeof this.brain.processClosedM5Candle === 'function') {
+      brainResult = await this.brain.processClosedM5Candle({ symbol, candleId: latestM5.candleId });
+    }
+
+    const decision = brainResult?.decision || {
       decisionId,
       symbol,
       status: 'NO_CANDIDATE',
@@ -170,34 +178,23 @@ export class MarketAnalysisService {
       direction: 'NONE',
       timeframeAgreement: false,
       timeframes: {
-        M5: {
-          direction: 'NONE',
-          trend: m5Analysis.marketContext.trend,
-          candleId: m5Analysis.candleId
-        },
-        M15: {
-          direction: 'NONE',
-          trend: m15Analysis.marketContext.trend,
-          candleId: m15Analysis.candleId
-        }
+        M5: { direction: 'NONE', trend: m5Analysis.marketContext.trend, candleId: m5Analysis.candleId },
+        M15: { direction: 'NONE', trend: m15Analysis.marketContext.trend, candleId: m15Analysis.candleId }
       },
       confidence: null,
-      reason: 'DESCRIPTIVE_ANALYSIS_ONLY',
-      rejectionReasons: ['NO_CONFIGURED_CANDIDATE_ENGINE'],
+      reason: 'BRAIN_PIPELINE_NOT_CONFIGURED',
+      rejectionReasons: ['BRAIN_PIPELINE_NOT_CONFIGURED'],
       createdAt: new Date().toISOString(),
       mode: 'PAPER'
     };
 
-    const existing = await this.decisions.getDecision?.(symbol, decisionId);
-    if (!existing) await this.decisions.saveDecision(decision);
+    const persisted = await this.decisions.getDecision?.(symbol, decision.decisionId || decisionId);
+    if (!persisted) await this.decisions.saveDecision(decision);
 
     return {
-      status: 'COMPLETED',
-      symbol,
-      decisionId,
+      status: 'COMPLETED', symbol, decisionId: decision.decisionId || decisionId,
       analysis: { M5: m5Analysis, M15: m15Analysis },
-      mode: 'PAPER',
-      processedAt: new Date().toISOString()
+      brain: brainResult, decision, mode: 'PAPER', processedAt: new Date().toISOString()
     };
   }
 
