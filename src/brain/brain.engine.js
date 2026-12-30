@@ -83,6 +83,7 @@ export class BrainEngine {
     // A directional strategy proposal is not an executable plan. Never invent entry/SL/TP.
     if(!Number.isFinite(decision.entryPrice)||!Number.isFinite(decision.stopLoss)||!Number.isFinite(decision.takeProfit)) {
       const blocked={...decision,status:'NO_CANDIDATE',outcome:'NO_CANDIDATE',rejectionReasons:[...(decision.rejectionReasons||[]),'TRADE_PLAN_NOT_CONFIGURED']};
+      await this.decisionCoordinator.rejectCandidate({symbol,decisionId:decision.decisionId,reasons:['TRADE_PLAN_NOT_CONFIGURED']});
       this.#markProcessed(symbol,latestM5,latestM15); this.state.recordAnalysis();
       return {status:'COMPLETED',decision:blocked,riskResult:{allowed:false,status:'NO_TRADE',reasons:['TRADE_PLAN_NOT_CONFIGURED'],mode:'PAPER'},mode:'PAPER',processedAt:new Date().toISOString()};
     }
@@ -90,14 +91,21 @@ export class BrainEngine {
     const positions=await this.positionsProvider?.()||[];
     const controls=await this.controlsProvider?.();
     if(!account) return {status:'NO_TRADE',reason:'VIRTUAL_ACCOUNT_UNAVAILABLE',mode:'PAPER'};
-    const candidate={...decision,direction:decision.direction==='BUY'?'BULLISH':'BEARISH',status:'CANDIDATE'};
+    const candidate={...decision,tradePlan:decision.tradePlan||{entryPrice:decision.entryPrice,stopLoss:decision.stopLoss,takeProfit:decision.takeProfit},direction:decision.direction==='BUY'?'BULLISH':'BEARISH',status:'CANDIDATE',mode:'PAPER'};
     const riskResult=await this.riskEngine.evaluate({candidate,account,positions,marketData:{history:loaded.history,quote:loaded.quote,instrument:loaded.instrument},controls});
     if(!riskResult?.allowed) {
       const blocked={...decision,status:'NO_CANDIDATE',outcome:'NO_CANDIDATE',rejectionReasons:[...(decision.rejectionReasons||[]),...(riskResult?.reasons||['RISK_GATE_REJECTED'])]};
+      await this.decisionCoordinator.rejectCandidate({symbol,decisionId:decision.decisionId,reasons:riskResult?.reasons||['RISK_GATE_REJECTED']});
       this.#markProcessed(symbol,latestM5,latestM15); this.state.recordAnalysis();
       return {status:'COMPLETED',decision:blocked,riskResult,mode:'PAPER',processedAt:new Date().toISOString()};
     }
-    const simulation=await this.paperTradingEngine.processCandidate(candidate,{account,positions,marketData:loaded.history,quote:loaded.quote,controls,approvedRisk:riskResult});
+    const simulation=await this.paperTradingEngine.processCandidate(candidate,{account,positions,marketData:loaded.history,quote:loaded.quote,controls,approvedRisk:riskResult,mode:'PAPER'});
+    if(!simulation?.accepted) {
+      const blocked={...decision,status:'NO_CANDIDATE',outcome:'NO_CANDIDATE',rejectionReasons:[...(decision.rejectionReasons||[]),simulation?.reason||'PAPER_SIMULATION_REJECTED']};
+      await this.decisionCoordinator.rejectCandidate({symbol,decisionId:decision.decisionId,reasons:[simulation?.reason||'PAPER_SIMULATION_REJECTED']});
+      this.#markProcessed(symbol,latestM5,latestM15); this.state.recordAnalysis();
+      return {status:'COMPLETED',decision:blocked,riskResult,simulation,mode:'PAPER',processedAt:new Date().toISOString()};
+    }
     this.#markProcessed(symbol,latestM5,latestM15); this.state.recordAnalysis();
     return {status:'COMPLETED',decision,riskResult,simulation,mode:'PAPER',processedAt:new Date().toISOString()};
   }
