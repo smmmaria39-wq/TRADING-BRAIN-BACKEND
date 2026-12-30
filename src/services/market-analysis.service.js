@@ -163,38 +163,51 @@ export class MarketAnalysisService {
       .update([symbol, m5Analysis.candleId, m15Analysis.candleId].join(':'))
       .digest('hex');
 
-    // A BrainEngine may be injected by the application composition root.
-    // Do not label descriptive indicators as a trading decision.
     let brainResult = null;
     if (this.brain && typeof this.brain.processClosedM5Candle === 'function') {
-      brainResult = await this.brain.processClosedM5Candle({ symbol, candleId: latestM5.candleId });
+      brainResult = await this.brain.processClosedM5Candle({
+        symbol,
+        candleId: latestM5.candleId
+      });
     }
 
-    const decision = brainResult?.decision || {
-      decisionId,
-      symbol,
-      status: 'NO_CANDIDATE',
-      outcome: 'ANALYSIS_ONLY',
-      direction: 'NONE',
-      timeframeAgreement: false,
-      timeframes: {
-        M5: { direction: 'NONE', trend: m5Analysis.marketContext.trend, candleId: m5Analysis.candleId },
-        M15: { direction: 'NONE', trend: m15Analysis.marketContext.trend, candleId: m15Analysis.candleId }
-      },
-      confidence: null,
-      reason: 'BRAIN_PIPELINE_NOT_CONFIGURED',
-      rejectionReasons: ['BRAIN_PIPELINE_NOT_CONFIGURED'],
-      createdAt: new Date().toISOString(),
-      mode: 'PAPER'
-    };
+    let decision = brainResult?.decision || null;
+    if (!decision) {
+      decision = {
+        decisionId,
+        symbol,
+        status: 'NO_CANDIDATE',
+        outcome: 'ANALYSIS_ONLY',
+        direction: 'NONE',
+        timeframeAgreement: false,
+        timeframes: {
+          M5: { direction: 'NONE', trend: m5Analysis.marketContext.trend, candleId: m5Analysis.candleId },
+          M15: { direction: 'NONE', trend: m15Analysis.marketContext.trend, candleId: m15Analysis.candleId }
+        },
+        confidence: null,
+        reason: brainResult?.reason || 'BRAIN_PIPELINE_NOT_CONFIGURED_OR_NOT_READY',
+        rejectionReasons: [brainResult?.reason || 'BRAIN_PIPELINE_NOT_CONFIGURED_OR_NOT_READY'],
+        configVersion: '1.0',
+        executionMode: 'PAPER',
+        createdAt: new Date().toISOString(),
+        mode: 'PAPER'
+      };
+    }
 
+    // BrainEngine/DecisionCoordinator normally persist their own decisions.
+    // This fallback is idempotent and only writes when no record exists.
     const persisted = await this.decisions.getDecision?.(symbol, decision.decisionId || decisionId);
     if (!persisted) await this.decisions.saveDecision(decision);
 
     return {
-      status: 'COMPLETED', symbol, decisionId: decision.decisionId || decisionId,
+      status: 'COMPLETED',
+      symbol,
+      decisionId: decision.decisionId || decisionId,
       analysis: { M5: m5Analysis, M15: m15Analysis },
-      brain: brainResult, decision, mode: 'PAPER', processedAt: new Date().toISOString()
+      brainResult,
+      decision,
+      mode: 'PAPER',
+      processedAt: new Date().toISOString()
     };
   }
 
