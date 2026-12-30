@@ -1,68 +1,89 @@
 // ===============================================
 // File: src/config/brain.config.js
-// Purpose: Central PAPER-only strategy, confidence and simulation configuration.
+// Purpose: Versioned, validated PAPER-only trading parameters.
 // ===============================================
 import { environment } from './environment.js';
 import { REQUIRED_TIMEFRAMES } from '../constants/timeframes.js';
 import { getEnabledInstruments } from './instruments.js';
 
-function optionalNumber(name, { min = -Infinity, max = Infinity } = {}) {
-  const raw = process.env[name];
-  if (raw === undefined || raw === '') return null;
-  const value = Number(raw);
-  if (!Number.isFinite(value) || value < min || value > max) {
-    throw new Error(`${name} must be a finite number between ${min} and ${max}.`);
+export const PAPER_CONFIG_VERSION = '1.0';
+export const CONFIDENCE_WEIGHTS = Object.freeze({
+  strategy: 0.25,
+  trend: 0.20,
+  momentum: 0.15,
+  marketStructure: 0.15,
+  priceAction: 0.10,
+  volatility: 0.05,
+  multiTimeframe: 0.10
+});
+
+export const PAPER_CONFIG = Object.freeze({
+  mode: 'PAPER',
+  version: PAPER_CONFIG_VERSION,
+  confidence: Object.freeze({
+    weights: CONFIDENCE_WEIGHTS,
+    thresholds: Object.freeze({
+      overall: 75, strategy: 70, trend: 60, momentum: 55,
+      marketStructure: 60, priceAction: 55, multiTimeframe: 70
+    })
+  }),
+  risk: Object.freeze({
+    riskPerPosition: 0.005,
+    maxOpenPositions: 3,
+    maxDailyDrawdown: 0.02,
+    maxAggregateOpenRisk: 0.015,
+    maxRiskPerInstrument: 0.005,
+    maxTotalMarginUsage: 0.20,
+    maxInstrumentMarginUsage: 0.10,
+    minimumRewardRisk: 1.5
+  }),
+  freshness: Object.freeze({ maxCompletedBarsOld: 2 }),
+  execution: Object.freeze({
+    fallback: Object.freeze({
+      majorForex: Object.freeze({ maxSpreadPips: 1.5, slippagePips: 0.3 }),
+      minorForex: Object.freeze({ maxSpreadPips: 2.5, slippagePips: 0.5 }),
+      gold: Object.freeze({ maxSpreadPoints: 30, slippagePoints: 5 })
+    }),
+    // Commission and swap intentionally require explicit instrument configuration.
+    commissionByInstrument: Object.freeze({}),
+    swapByInstrument: Object.freeze({})
+  }),
+  enabledInstruments: Object.freeze(getEnabledInstruments()),
+  timeframes: Object.freeze([...REQUIRED_TIMEFRAMES]),
+  simulationOnly: true
+});
+
+export const LIVE_CONFIG = Object.freeze({ mode: 'LIVE', enabled: false });
+
+export function validateBrainConfig(config = PAPER_CONFIG) {
+  if (config?.mode !== 'PAPER' || config?.simulationOnly !== true) {
+    throw new Error('Only isolated PAPER_CONFIG is supported.');
   }
-  return value;
+  const weightTotal = Object.values(config.confidence?.weights || {}).reduce((a, b) => a + b, 0);
+  if (Math.abs(weightTotal - 1) > 1e-9) throw new Error('Confidence weights must total exactly 1.');
+  const r = config.risk || {};
+  for (const key of ['riskPerPosition', 'maxDailyDrawdown', 'maxAggregateOpenRisk', 'maxRiskPerInstrument', 'maxTotalMarginUsage', 'maxInstrumentMarginUsage']) {
+    if (!Number.isFinite(r[key]) || r[key] <= 0 || r[key] >= 1) throw new Error(`Invalid PAPER risk parameter: ${key}`);
+  }
+  if (!Number.isInteger(r.maxOpenPositions) || r.maxOpenPositions !== 3) throw new Error('PAPER maxOpenPositions must be 3.');
+  if (r.riskPerPosition > 0.005 || r.maxDailyDrawdown > 0.02 || r.maxAggregateOpenRisk > 0.015 || r.maxRiskPerInstrument > 0.005 || r.maxTotalMarginUsage > 0.20 || r.maxInstrumentMarginUsage > 0.10) throw new Error('PAPER risk configuration exceeds the approved baseline.');
+  if (LIVE_CONFIG.enabled !== false) throw new Error('LIVE execution must remain disabled.');
+  return true;
 }
 
-function parseWeights() {
-  const raw = process.env.BRAIN_CONFIDENCE_WEIGHTS;
-  if (!raw) return Object.freeze({});
-  let parsed;
-  try { parsed = JSON.parse(raw); }
-  catch { throw new Error('BRAIN_CONFIDENCE_WEIGHTS must be valid JSON.'); }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) ||
-      Object.values(parsed).length === 0 ||
-      Object.values(parsed).some(value => !Number.isFinite(value) || value < 0)) {
-    throw new Error('BRAIN_CONFIDENCE_WEIGHTS must be a non-empty object of non-negative numeric weights.');
-  }
-  return Object.freeze({ ...parsed });
-}
-
-const confidenceWeights = parseWeights();
-const minimumConfidence = optionalNumber('BRAIN_MINIMUM_CONFIDENCE', { min: 0, max: 100 });
-const initialVirtualBalance = optionalNumber('PAPER_INITIAL_BALANCE', { min: Number.MIN_VALUE });
+validateBrainConfig();
 
 export const BRAIN_CONFIG = Object.freeze({
-  mode: 'PAPER',
-  timeframes: Object.freeze([...REQUIRED_TIMEFRAMES]),
+  mode: 'PAPER', timeframes: PAPER_CONFIG.timeframes,
   configuredTimeframes: Object.freeze([...environment.defaultTimeframes]),
-  instruments: Object.freeze(getEnabledInstruments()),
+  instruments: PAPER_CONFIG.enabledInstruments,
   analysisTrigger: 'NEWLY_CLOSED_M5_CANDLE',
   requireLatestCompletedM15: true,
   maxActiveCandidatesPerInstrument: 1,
   simulationOnly: true,
-  confidence: Object.freeze({
-    calculationVersion: process.env.BRAIN_CONFIDENCE_VERSION || null,
-    minimumConfidence,
-    weights: confidenceWeights
-  }),
-  simulation: Object.freeze({
-    initialVirtualBalance,
-    spread: optionalNumber('PAPER_SPREAD_PRICE', { min: 0 }),
-    slippage: optionalNumber('PAPER_SLIPPAGE_PRICE', { min: 0 }),
-    maximumSpread: optionalNumber('PAPER_MAX_SPREAD_PRICE', { min: 0 }),
-    maximumSlippage: optionalNumber('PAPER_MAX_SLIPPAGE_PRICE', { min: 0 })
-  }),
-  // Strategy-specific thresholds and trade-plan rules must be supplied explicitly.
-  strategy: Object.freeze({
-    minimumAgreement: optionalNumber('BRAIN_MINIMUM_STRATEGY_AGREEMENT', { min: 1 }),
-    minimumCandlesM5: optionalNumber('BRAIN_MINIMUM_CANDLES_M5', { min: 2 }),
-    minimumCandlesM15: optionalNumber('BRAIN_MINIMUM_CANDLES_M15', { min: 2 })
-  }),
-  get configured() {
-    return Number.isFinite(minimumConfidence) && Object.keys(confidenceWeights).length > 0 &&
-      Boolean(process.env.BRAIN_CONFIDENCE_VERSION) && Number.isFinite(initialVirtualBalance);
-  }
+  configVersion: PAPER_CONFIG_VERSION,
+  confidence: PAPER_CONFIG.confidence,
+  risk: PAPER_CONFIG.risk,
+  execution: PAPER_CONFIG.execution,
+  freshness: PAPER_CONFIG.freshness
 });
