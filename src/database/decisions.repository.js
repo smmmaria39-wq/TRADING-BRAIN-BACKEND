@@ -233,6 +233,87 @@ export const decisionsRepository = Object.freeze({
     return writeCandidateAtomically(record);
   },
 
+
+
+  /**
+   * Lists only active, actionable PAPER candidates not yet acknowledged
+   * by this connector. A proposal without a complete price plan is never delivered.
+   */
+  async listPendingDecisions({ symbols = [], connectorId, limit = 50 } = {}) {
+    if (typeof connectorId !== 'string' || !connectorId.trim()) throw new Error('connectorId is required.');
+    if (!Array.isArray(symbols) || !symbols.length) throw new Error('At least one supported symbol is required.');
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new Error('Pending decision limit must be between 1 and 100.');
+    const connectorKey = Buffer.from(connectorId).toString('base64url');
+    const rows = await Promise.all(symbols.map(symbol => this.listDecisions(String(symbol).toUpperCase(), 5000)));
+    return rows.flat()
+      .filter(item => {
+        const plan = item?.tradePlan && typeof item.tradePlan === 'object' ? item.tradePlan : item;
+        const validPlan = [plan?.entryPrice, plan?.stopLoss, plan?.takeProfit].every(value => Number.isFinite(Number(value)) && Number(value) > 0);
+        return item?.status === 'CANDIDATE' && item.active === true &&
+          ['BUY', 'SELL'].includes(item.direction) && validPlan &&
+          !['RECEIVED', 'REJECTED'].includes(item.deliveryAcks?.[connectorKey]?.status);
+      })
+      .sort((a, b) => String(a.createdAt || a.recordedAt || '').localeCompare(String(b.createdAt || b.recordedAt || '')))
+      .slice(0, limit);
+  },
+
+  /** Records an idempotent connector receipt acknowledgement. */
+  async acknowledgeDecision({ symbol, decisionId, connectorId, status = 'RECEIVED' } = {}) {
+    const normalizedSymbol = String(symbol || '').toUpperCase();
+    if (!normalizedSymbol || !decisionId || typeof connectorId !== 'string' || !connectorId.trim()) throw new Error('symbol, decisionId and connectorId are required.');
+    if (!['RECEIVED', 'REJECTED'].includes(status)) throw new Error('Acknowledgement status must be RECEIVED or REJECTED.');
+    const connectorKey = Buffer.from(connectorId).toString('base64url');
+    const path = paths.decision(normalizedSymbol, decisionId);
+    const result = await databaseService.transaction(path, current => {
+      if (!current || current.status !== 'CANDIDATE' || current.active !== true) return current;
+      const acks = current.deliveryAcks && typeof current.deliveryAcks === 'object' ? current.deliveryAcks : {};
+      const previous = acks[connectorKey];
+      if (previous?.status === 'RECEIVED') return current;
+      return {
+        ...current,
+        deliveryAcks: {
+          ...acks,
+          [connectorKey]: {
+            connectorId,
+            status,
+            acknowledgedAt: new Date().toISOString()
+          }
+        }
+      };
+    });
+    const updated = result.value;
+    if (!updated || updated.decisionId !== decisionId) return { acknowledged: false, reason: 'DECISION_NOT_FOUND_OR_INACTIVE' };
+    return { acknowledged: updated.deliveryAcks?.[connectorKey]?.status === status || updated.deliveryAcks?.[connectorKey]?.status === 'RECEIVED', decisionId, symbol: normalizedSymbol, status: updated.deliveryAcks?.[connectorKey]?.status || status };
+  },
+
+  /**
+   * Converts a rejected candidate into an auditable NO_CANDIDATE record
+   * and releases the per-symbol active-candidate slot atomically.
+   */
+  async rejectCandidate({ symbol, decisionId, reasons = [] } = {}) {
+    const normalizedSymbol = String(symbol || '').toUpperCase();
+    if (!normalizedSymbol || !decisionId) throw new Error('symbol and decisionId are required.');
+    const symbolPath = paths.decisions(normalizedSymbol);
+    const result = await databaseService.transaction(symbolPath, current => {
+      if (!current || !current[decisionId]) return current;
+      const existing = current[decisionId];
+      if (existing.status !== 'CANDIDATE') return current;
+      return {
+        ...current,
+        [decisionId]: {
+          ...existing,
+          status: 'NO_CANDIDATE',
+          outcome: 'NO_CANDIDATE',
+          active: false,
+          rejectionReasons: [...new Set([...(existing.rejectionReasons || []), ...reasons.map(String)])],
+          rejectedAt: new Date().toISOString()
+        }
+      };
+    });
+    const updated = result.value?.[decisionId];
+    return updated || null;
+  },
+
   /**
    * Releases a candidate without deleting its audit record.
    */
