@@ -81,6 +81,8 @@ async function writeCandidateAtomically(record) {
   );
 
   if (!result.committed) {
+    const alreadyPresent = result.value?.[record.decisionId];
+    if (alreadyPresent) return { reserved: true, decisionId: record.decisionId, existing: true };
     const existing = Object.values(result.value || {}).find(
       item =>
         item &&
@@ -159,12 +161,11 @@ export const decisionsRepository = Object.freeze({
 
     // NO_CANDIDATE records are stored directly under:
     // decisions/{symbol}/{decisionId}
-    await databaseService.set(
+    await databaseService.setIfAbsent(
       paths.decision(record.symbol, record.decisionId),
       record
     );
-
-    return record;
+    return (await databaseService.get(paths.decision(record.symbol, record.decisionId))) || record;
   },
 
   /**
