@@ -1,353 +1,107 @@
 // ===============================================
 // File: src/brain/brain.engine.js
-// Purpose: Orchestrates the complete analysis cycle
-//          from data readiness to decision and persistence
+// Purpose: Orchestrates validated M5/M15 analysis and PAPER-only simulation.
 // ===============================================
-
 export class BrainEngine {
-    constructor({
-        state,
-        timeframeManager,
-        m5Engine,
-        m15Engine,
-        strategyManager,
-        decisionEngine,
-        decisionCoordinator,
-        riskEngine,
-        paperTradingEngine,
-        settingsProvider,
-        healthMonitor
-    }) {
-        const dependencies = {
-            state,
-            timeframeManager,
-            m5Engine,
-            m15Engine,
-            strategyManager,
-            decisionEngine,
-            decisionCoordinator,
-            riskEngine,
-            paperTradingEngine,
-            settingsProvider,
-            healthMonitor
-        };
-
-        for (const [name, dependency] of Object.entries(dependencies)) {
-            if (!dependency) {
-                throw new Error(
-                    `BrainEngine requires dependency: ${name}`
-                );
-            }
-        }
-
-        this.state = state;
-        this.timeframeManager = timeframeManager;
-        this.m5Engine = m5Engine;
-        this.m15Engine = m15Engine;
-        this.strategyManager = strategyManager;
-        this.decisionEngine = decisionEngine;
-        this.decisionCoordinator = decisionCoordinator;
-        this.riskEngine = riskEngine;
-        this.paperTradingEngine = paperTradingEngine;
-        this.settingsProvider = settingsProvider;
-        this.healthMonitor = healthMonitor;
-
-        this.cycleLocks = new Map();
+  constructor({ state, timeframeManager, m5Engine, m15Engine, strategyManager,
+    decisionEngine, decisionCoordinator, riskEngine, paperTradingEngine,
+    settingsProvider, healthMonitor, accountProvider = null,
+    positionsProvider = null, controlsProvider = null } = {}) {
+    const required = { state, timeframeManager, m5Engine, m15Engine, strategyManager,
+      decisionEngine, decisionCoordinator, riskEngine, paperTradingEngine,
+      settingsProvider, healthMonitor };
+    for (const [name, value] of Object.entries(required)) if (!value) throw new Error(`BrainEngine requires dependency: ${name}`);
+    this.state=state; this.timeframeManager=timeframeManager; this.m5Engine=m5Engine;
+    this.m15Engine=m15Engine; this.strategyManager=strategyManager;
+    this.decisionEngine=decisionEngine; this.decisionCoordinator=decisionCoordinator;
+    this.riskEngine=riskEngine; this.paperTradingEngine=paperTradingEngine;
+    this.settingsProvider=settingsProvider; this.healthMonitor=healthMonitor;
+    this.accountProvider=accountProvider; this.positionsProvider=positionsProvider;
+    this.controlsProvider=controlsProvider; this.cycleLocks=new Map();
+  }
+  async start() {
+    const settings=await this.settingsProvider.getSettings(); this.assertPaperMode(settings);
+    if(settings.enabled!==true) throw new Error('Brain is disabled in system settings.');
+    const ready=await this.healthMonitor.checkReadiness();
+    if(!ready?.ready) throw new Error(`Brain cannot start: ${ready?.reason || 'System not ready.'}`);
+    return this.state.start();
+  }
+  async stop(reason='Manual stop') { return this.state.stop(reason); }
+  async pause(reason='Manual pause') { return this.state.pause(reason); }
+  async resume() {
+    const settings=await this.settingsProvider.getSettings(); this.assertPaperMode(settings);
+    if(settings.enabled!==true) throw new Error('Brain is disabled in system settings.');
+    const ready=await this.healthMonitor.checkReadiness();
+    if(!ready?.ready) throw new Error(`Brain cannot resume: ${ready?.reason || 'System not ready.'}`);
+    return this.state.resume();
+  }
+  assertPaperMode(settings) {
+    if(!settings || settings.mode!=='PAPER') { const e=new Error('TRADING-BRAIN supports PAPER mode only.'); e.code='UNSUPPORTED_MODE'; throw e; }
+  }
+  async processClosedM5Candle({symbol,candleId}={}) {
+    const normalized=String(symbol||'').toUpperCase();
+    if(!normalized||!candleId) throw new Error('Symbol and completed M5 candle ID are required.');
+    if(this.state.status!=='RUNNING'||!this.state.enabled||this.state.paused) return {status:'SKIPPED',reason:'BRAIN_NOT_RUNNING',mode:'PAPER'};
+    if(this.cycleLocks.has(normalized)) return {status:'SKIPPED',reason:'ANALYSIS_ALREADY_RUNNING',mode:'PAPER'};
+    const task=this.runAnalysisCycle({symbol:normalized,candleId}); this.cycleLocks.set(normalized,task);
+    try { return await task; } catch(error) { this.state.recordError(error); throw error; }
+    finally { this.cycleLocks.delete(normalized); }
+  }
+  async runAnalysisCycle({symbol,candleId}) {
+    const settings=await this.settingsProvider.getSettings(); this.assertPaperMode(settings);
+    if(settings.enabled!==true) return {status:'SKIPPED',reason:'BRAIN_DISABLED_IN_SETTINGS',mode:'PAPER'};
+    if(settings.paused===true||settings.emergencyStop===true) return {status:'SKIPPED',reason:'SYSTEM_SAFETY_CONTROL_ACTIVE',mode:'PAPER'};
+    const readiness=await this.healthMonitor.checkReadiness();
+    if(!readiness?.ready) { this.state.setStatus('DEGRADED'); return {status:'NO_TRADE',reason:'SYSTEM_NOT_READY',details:readiness?.reason??null,mode:'PAPER'}; }
+    if(this.state.hasProcessedCandle(symbol,'M5',candleId)) return {status:'SKIPPED',reason:'M5_CANDLE_ALREADY_PROCESSED',mode:'PAPER'};
+    // TimeframeManager's public contract is loadCombinedHistory({symbol,candleId}).
+    const loaded=await this.timeframeManager.loadCombinedHistory({symbol,candleId});
+    if(!loaded?.valid) return {status:'NO_TRADE',reason:loaded?.reason||'INVALID_TIMEFRAME_HISTORY',details:loaded?.details||null,mode:'PAPER'};
+    const {M5:m5History,M15:m15History}=loaded.history;
+    const latestM5=loaded.latest.M5, latestM15=loaded.latest.M15;
+    if(this.state.hasProcessedPair?.(symbol,latestM5.candleId,latestM15.candleId)) return {status:'SKIPPED',reason:'CANDLE_PAIR_ALREADY_PROCESSED',mode:'PAPER'};
+    const now=Date.parse(latestM5.closeTime);
+    // M5/M15 engines require named arguments; passing raw arrays was a contract bug.
+    const [m5Features,m15Features]=await Promise.all([
+      this.m5Engine.analyze({symbol,candles:m5History,now}),
+      this.m15Engine.analyze({symbol,candles:m15History,now})
+    ]);
+    if(m5Features?.status==='NO_CANDIDATE'||m15Features?.status==='NO_CANDIDATE') return {status:'NO_TRADE',reason:'TIMEFRAME_ANALYSIS_NOT_READY',details:{M5:m5Features?.reason,M15:m15Features?.reason},mode:'PAPER'};
+    const [m5Strategies,m15Strategies]=await Promise.all([
+      this.strategyManager.evaluate({symbol,timeframe:'M5',candle:latestM5,features:m5Features}),
+      this.strategyManager.evaluate({symbol,timeframe:'M15',candle:latestM15,features:m15Features})
+    ]);
+    const m5Decision=this.decisionEngine.generate({symbol,timeframe:'M5',candleId:latestM5.candleId,strategyResults:m5Strategies.results});
+    const m15Decision=this.decisionEngine.generate({symbol,timeframe:'M15',candleId:latestM15.candleId,strategyResults:m15Strategies.results});
+    const decision=await this.decisionCoordinator.coordinate({symbol,
+      m5Decision:{...m5Decision,status:m5Decision.outcome==='CANDIDATE_PROPOSAL'?'CANDIDATE':'NO_CANDIDATE'},
+      m15Decision:{...m15Decision,status:m15Decision.outcome==='CANDIDATE_PROPOSAL'?'CANDIDATE':'NO_CANDIDATE'}});
+    if(decision.status!=='CANDIDATE') {
+      this.#markProcessed(symbol,latestM5,latestM15); this.state.recordAnalysis();
+      return {status:'COMPLETED',decision,riskResult:{allowed:false,status:'NO_TRADE',reasons:decision.rejectionReasons||['NO_VALID_CANDIDATE'],mode:'PAPER'},mode:'PAPER',processedAt:new Date().toISOString()};
     }
-
-    async start() {
-        const settings = await this.settingsProvider.getSettings();
-
-        this.assertPaperMode(settings);
-
-        if (settings.enabled === false) {
-            throw new Error('Brain is disabled in system settings.');
-        }
-
-        this.state.start();
-
-        return this.state.getSnapshot();
+    // A directional strategy proposal is not an executable plan. Never invent entry/SL/TP.
+    if(!Number.isFinite(decision.entryPrice)||!Number.isFinite(decision.stopLoss)||!Number.isFinite(decision.takeProfit)) {
+      const blocked={...decision,status:'NO_CANDIDATE',outcome:'NO_CANDIDATE',rejectionReasons:[...(decision.rejectionReasons||[]),'TRADE_PLAN_NOT_CONFIGURED']};
+      this.#markProcessed(symbol,latestM5,latestM15); this.state.recordAnalysis();
+      return {status:'COMPLETED',decision:blocked,riskResult:{allowed:false,status:'NO_TRADE',reasons:['TRADE_PLAN_NOT_CONFIGURED'],mode:'PAPER'},mode:'PAPER',processedAt:new Date().toISOString()};
     }
-
-    async stop(reason = 'Manual stop') {
-        this.state.stop(reason);
-
-        return this.state.getSnapshot();
+    const account=await this.accountProvider?.();
+    const positions=await this.positionsProvider?.()||[];
+    const controls=await this.controlsProvider?.();
+    if(!account) return {status:'NO_TRADE',reason:'VIRTUAL_ACCOUNT_UNAVAILABLE',mode:'PAPER'};
+    const candidate={...decision,direction:decision.direction==='BUY'?'BULLISH':'BEARISH',status:'CANDIDATE'};
+    const riskResult=await this.riskEngine.evaluate({candidate,account,positions,marketData:{history:loaded.history,quote:loaded.quote,instrument:loaded.instrument},controls});
+    if(!riskResult?.allowed) {
+      const blocked={...decision,status:'NO_CANDIDATE',outcome:'NO_CANDIDATE',rejectionReasons:[...(decision.rejectionReasons||[]),...(riskResult?.reasons||['RISK_GATE_REJECTED'])]};
+      this.#markProcessed(symbol,latestM5,latestM15); this.state.recordAnalysis();
+      return {status:'COMPLETED',decision:blocked,riskResult,mode:'PAPER',processedAt:new Date().toISOString()};
     }
-
-    async pause(reason = 'Manual pause') {
-        this.state.pause(reason);
-
-        return this.state.getSnapshot();
-    }
-
-    async resume() {
-        const readiness = await this.healthMonitor.checkReadiness();
-
-        if (!readiness.ready) {
-            throw new Error(
-                `Brain cannot resume: ${readiness.reason ?? 'System not ready.'}`
-            );
-        }
-
-        const settings = await this.settingsProvider.getSettings();
-
-        this.assertPaperMode(settings);
-
-        this.state.resume();
-
-        return this.state.getSnapshot();
-    }
-
-    assertPaperMode(settings) {
-        if (!settings || settings.mode !== 'PAPER') {
-            const error = new Error(
-                'TRADING-BRAIN supports PAPER mode only.'
-            );
-
-            error.code = 'UNSUPPORTED_MODE';
-
-            throw error;
-        }
-    }
-
-    async processClosedM5Candle({
-        symbol,
-        candleId
-    }) {
-        if (!symbol || !candleId) {
-            throw new Error('Symbol and completed M5 candle ID are required.');
-        }
-
-        if (
-            this.state.status !== 'RUNNING' ||
-            !this.state.enabled ||
-            this.state.paused
-        ) {
-            return {
-                status: 'SKIPPED',
-                reason: 'BRAIN_NOT_RUNNING'
-            };
-        }
-
-        if (this.cycleLocks.has(symbol)) {
-            return {
-                status: 'SKIPPED',
-                reason: 'ANALYSIS_ALREADY_RUNNING'
-            };
-        }
-
-        const operation = this.runAnalysisCycle({
-            symbol,
-            candleId
-        });
-
-        this.cycleLocks.set(symbol, operation);
-
-        try {
-            return await operation;
-        } catch (error) {
-            this.state.recordError(error);
-            throw error;
-        } finally {
-            this.cycleLocks.delete(symbol);
-        }
-    }
-
-    async runAnalysisCycle({ symbol, candleId }) {
-        const settings = await this.settingsProvider.getSettings();
-
-        this.assertPaperMode(settings);
-
-        if (settings.enabled === false) {
-            return {
-                status: 'SKIPPED',
-                reason: 'BRAIN_DISABLED_IN_SETTINGS'
-            };
-        }
-
-        if (settings.paused === true || settings.emergencyStop === true) {
-            return {
-                status: 'SKIPPED',
-                reason: 'SYSTEM_SAFETY_CONTROL_ACTIVE'
-            };
-        }
-
-        const readiness = await this.healthMonitor.checkReadiness();
-
-        if (!readiness.ready) {
-            this.state.setStatus('DEGRADED');
-
-            return {
-                status: 'NO_CANDIDATE',
-                reason: 'SYSTEM_NOT_READY',
-                details: readiness.reason ?? null
-            };
-        }
-
-        if (
-            this.state.hasProcessedCandle(symbol, 'M5', candleId)
-        ) {
-            return {
-                status: 'SKIPPED',
-                reason: 'M5_CANDLE_ALREADY_PROCESSED'
-            };
-        }
-
-        // 1. Load correctly ordered completed candle history.
-        const history = await this.timeframeManager.loadAnalysisHistory({
-            symbol,
-            requiredTimeframes: ['M5', 'M15']
-        });
-
-        if (
-            !history ||
-            !Array.isArray(history.M5) ||
-            !Array.isArray(history.M15)
-        ) {
-            return {
-                status: 'NO_CANDIDATE',
-                reason: 'INSUFFICIENT_TIMEFRAME_HISTORY'
-            };
-        }
-
-        // 2. Validate market data and completed candle selection.
-        const validated = await this.timeframeManager.validateHistory({
-            symbol,
-            history,
-            requireCompletedCandles: true
-        });
-
-        if (!validated.valid) {
-            return {
-                status: 'NO_CANDIDATE',
-                reason: 'INVALID_MARKET_DATA',
-                details: validated.errors ?? []
-            };
-        }
-
-        const latestM5 = validated.history.M5.at(-1);
-        const latestM15 = validated.history.M15.at(-1);
-
-        if (this.state.hasProcessedPair?.(symbol, latestM5.candleId, latestM15.candleId)) {
-            return { status: 'SKIPPED', reason: 'CANDLE_PAIR_ALREADY_PROCESSED' };
-        }
-
-        if (latestM5.candleId !== candleId) {
-            return {
-                status: 'NO_CANDIDATE',
-                reason: 'M5_TRIGGER_CANDLE_MISMATCH'
-            };
-        }
-
-        // 3. Calculate M5 and M15 analysis independently.
-        const [m5Features, m15Features] = await Promise.all([
-            this.m5Engine.analyze(validated.history.M5),
-            this.m15Engine.analyze(validated.history.M15)
-        ]);
-
-        // 4. Run registered strategies independently per timeframe.
-        const [m5Strategies, m15Strategies] = await Promise.all([
-            this.strategyManager.evaluate({
-                symbol,
-                timeframe: 'M5',
-                candle: latestM5,
-                features: m5Features
-            }),
-
-            this.strategyManager.evaluate({
-                symbol,
-                timeframe: 'M15',
-                candle: latestM15,
-                features: m15Features
-            })
-        ]);
-
-        // 5. Convert strategy results into timeframe decisions.
-        const m5Decision = this.decisionEngine.generate({
-            symbol,
-            timeframe: 'M5',
-            candleId: latestM5.candleId,
-            strategyResults: m5Strategies.results
-        });
-
-        const m15Decision = this.decisionEngine.generate({
-            symbol,
-            timeframe: 'M15',
-            candleId: latestM15.candleId,
-            strategyResults: m15Strategies.results
-        });
-
-        // 6. Require strict M5/M15 agreement.
-        const decision = await this.decisionCoordinator.coordinate({
-            symbol,
-            m5Decision: {
-                ...m5Decision,
-                status: m5Decision.outcome === 'CANDIDATE_PROPOSAL'
-                    ? 'CANDIDATE'
-                    : 'NO_CANDIDATE'
-            },
-            m15Decision: {
-                ...m15Decision,
-                status: m15Decision.outcome === 'CANDIDATE_PROPOSAL'
-                    ? 'CANDIDATE'
-                    : 'NO_CANDIDATE'
-            }
-        });
-
-        // 7. Run the simulation-only risk gate.
-        const riskResult = await this.riskEngine.evaluate({
-            mode: 'PAPER',
-            symbol,
-            decision,
-            marketData: validated.history,
-            features: {
-                M5: m5Features,
-                M15: m15Features
-            }
-        });
-
-        if (!riskResult.allowed) {
-            return {
-                ...decision,
-                status: 'NO_CANDIDATE',
-                outcome: 'NO_CANDIDATE',
-                rejectionReasons: [
-                    ...(decision.rejectionReasons ?? []),
-                    ...(riskResult.reasons ?? ['RISK_GATE_REJECTED'])
-                ]
-            };
-        }
-
-        // 8. Update only the virtual simulation ledger.
-        if (decision.outcome === 'CANDIDATE') {
-            if (settings.paused !== true) {
-                await this.paperTradingEngine.processCandidate({
-                    decision,
-                    marketData: validated.history,
-                    riskResult
-                });
-            }
-        }
-
-        // 9. Record the processed candle after successful processing.
-        this.state.markCandleProcessed(symbol, 'M5', candleId);
-        this.state.markCandleProcessed(symbol, 'M15', latestM15.candleId);
-        this.state.markPairProcessed?.(symbol, latestM5.candleId, latestM15.candleId);
-
-        this.state.recordAnalysis();
-
-        return {
-            status: 'COMPLETED',
-            decision,
-            riskResult,
-            processedAt: new Date().toISOString()
-        };
-    }
-
-    getStatus() {
-        return this.state.getSnapshot();
-    }
+    const simulation=await this.paperTradingEngine.processCandidate(candidate,{account,positions,marketData:loaded.history,quote:loaded.quote,controls,approvedRisk:riskResult});
+    this.#markProcessed(symbol,latestM5,latestM15); this.state.recordAnalysis();
+    return {status:'COMPLETED',decision,riskResult,simulation,mode:'PAPER',processedAt:new Date().toISOString()};
+  }
+  #markProcessed(symbol,m5,m15) { this.state.markCandleProcessed(symbol,'M5',m5.candleId); this.state.markCandleProcessed(symbol,'M15',m15.candleId); this.state.markPairProcessed?.(symbol,m5.candleId,m15.candleId); }
+  getStatus() { return this.state.getSnapshot(); }
 }
-
 export default BrainEngine;

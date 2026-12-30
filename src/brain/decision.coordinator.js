@@ -108,6 +108,11 @@ export class DecisionCoordinator {
    });
   }
   
+  if ((m5Decision.outcome && m5Decision.outcome !== 'CANDIDATE_PROPOSAL') ||
+      (m15Decision.outcome && m15Decision.outcome !== 'CANDIDATE_PROPOSAL')) {
+   return this.persistNoCandidate({ symbol, decisionId, m5Decision, m15Decision, reason: 'INVALID_PROPOSAL_STATE' });
+  }
+
   if (m5Decision.direction !== m15Decision.direction) {
    return this.persistNoCandidate({
     symbol,

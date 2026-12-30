@@ -34,7 +34,7 @@ export class StrategyManager {
     results.push({ strategy: name, status: 'INVALID', direction: 'NEUTRAL', evidence: [], validationErrors: checked?.errors || ['INVALID_STRATEGY_RESULT'] });
     continue;
    }
-   results.push({ ...output, strategy: name });
+   results.push({ ...output, strategy: name, evidence: Array.isArray(output.evidence) ? output.evidence : [] });
   }
   return { symbol: input.symbol, timeframe: input.timeframe, evaluatedAt: new Date().toISOString(), strategyCount: results.length, results };
  }

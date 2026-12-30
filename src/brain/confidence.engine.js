@@ -106,6 +106,7 @@ export class ConfidenceEngine {
   
   return {
    score: weightedScore / appliedWeight,
+   evidenceCount: breakdown.length,
    calculationVersion: this.calculationVersion,
    appliedWeight,
    totalConfiguredWeight: this.totalWeight,

@@ -89,6 +89,7 @@ export class BrainState {
   if (!symbol || !m5CandleId || !m15CandleId) throw new Error('Symbol and both candle IDs are required.');
   const value = { m5CandleId, m15CandleId, processedAt: new Date().toISOString() };
   this.lastProcessedPairs.set(symbol, value);
+  if (this.lastProcessedPairs.size > 1000) this.lastProcessedPairs.delete(this.lastProcessedPairs.keys().next().value);
   return value;
  }
 
@@ -104,10 +105,8 @@ export class BrainState {
   
   const key = `${symbol}:${timeframe}`;
   
-  this.lastProcessedCandles.set(key, {
-   candleId,
-   processedAt: new Date().toISOString()
-  });
+  this.lastProcessedCandles.set(key, { candleId, processedAt: new Date().toISOString() });
+  if (this.lastProcessedCandles.size > 2000) this.lastProcessedCandles.delete(this.lastProcessedCandles.keys().next().value);
   
   return this.getLastProcessedCandle(symbol, timeframe);
  }
