@@ -1,146 +1,37 @@
 // ===============================================
 // File: src/brain/decision.coordinator.js
-// Purpose: Combines M5/M15 decisions, enforces agreement,
-//          candidate uniqueness and stable decision IDs.
+// Purpose: Enforce M5/M15 agreement, candidate validation and idempotent persistence.
 // ===============================================
-import { createHash } from 'node:crypto';
-
-function getTradePlan(decision) {
-  const plan = decision?.tradePlan && typeof decision.tradePlan === 'object'
-    ? decision.tradePlan
-    : decision;
-  const entryPrice = Number(plan?.entryPrice);
-  const stopLoss = Number(plan?.stopLoss);
-  const takeProfit = Number(plan?.takeProfit);
-  if (![entryPrice, stopLoss, takeProfit].every(Number.isFinite) ||
-      entryPrice <= 0 || stopLoss <= 0 || takeProfit <= 0) return null;
-  return {
-    entryPrice,
-    stopLoss,
-    takeProfit,
-    ...(Number.isFinite(Number(plan.riskRewardRatio)) ? { riskRewardRatio: Number(plan.riskRewardRatio) } : {}),
-    ...(plan.planId ? { planId: String(plan.planId) } : {}),
-    ...(plan.method ? { method: String(plan.method) } : {})
-  };
-}
-
+import {createHash} from 'node:crypto';
 export class DecisionCoordinator {
-  constructor({ decisionsRepository, activeCandidateRepository = null } = {}) {
-    this.decisionsRepository = decisionsRepository;
-    this.activeCandidateRepository = activeCandidateRepository;
-    this.inFlight = new Map();
+  constructor({decisionsRepository,activeCandidateRepository=null,configVersion='1.0',minimumRewardRisk=1.5}={}) { if(!decisionsRepository?.saveDecision)throw new Error('Decision repository is required.');this.decisionsRepository=decisionsRepository;this.activeCandidateRepository=activeCandidateRepository||decisionsRepository;this.configVersion=configVersion;this.minimumRewardRisk=minimumRewardRisk;this.inFlight=new Map(); }
+  createStableDecisionId({symbol,m5CandleId,m15CandleId}) { return createHash('sha256').update([symbol,m5CandleId,m15CandleId,this.configVersion].join(':')).digest('hex'); }
+  async coordinate({symbol,m5Decision,m15Decision,marketContext={}}={}) {
+    if(!symbol||m5Decision?.timeframe!=='M5'||m15Decision?.timeframe!=='M15'||m5Decision.symbol!==symbol||m15Decision.symbol!==symbol||!m5Decision.candleId||!m15Decision.candleId)throw new Error('Matching M5/M15 decisions are required.');
+    const decisionId=this.createStableDecisionId({symbol,m5CandleId:m5Decision.candleId,m15CandleId:m15Decision.candleId});
+    if(this.inFlight.has(decisionId))return this.inFlight.get(decisionId);
+    const task=this.process({symbol,m5Decision,m15Decision,decisionId,marketContext});this.inFlight.set(decisionId,task);
+    try{return await task;}finally{this.inFlight.delete(decisionId);}
   }
-
-  createStableDecisionId({ symbol, m5CandleId, m15CandleId }) {
-    return createHash('sha256').update([symbol, m5CandleId, m15CandleId].join(':')).digest('hex');
+  async process({symbol,m5Decision,m15Decision,decisionId,marketContext}) {
+    const existing=await this.decisionsRepository.getDecision?.(symbol,decisionId);if(existing)return existing;
+    const reasons=[];
+    if(m5Decision.outcome!=='CANDIDATE_PROPOSAL'||m15Decision.outcome!=='CANDIDATE_PROPOSAL')reasons.push('TIMEFRAME_SETUP_NOT_VALIDATED');
+    if(m5Decision.direction!==m15Decision.direction||!['BUY','SELL'].includes(m5Decision.direction))reasons.push('TIMEFRAME_DIRECTION_DISAGREEMENT');
+    if(marketContext.M5?.direction&&marketContext.M15?.direction&&marketContext.M5.direction!==marketContext.M15.direction)reasons.push('MARKET_CONTEXT_TIMEFRAME_CONFLICT');
+    const plan=m5Decision.tradePlan;
+    if(!plan||!['entryPrice','stopLoss','takeProfit'].every(k=>Number.isFinite(Number(plan[k]))))reasons.push('TRADE_PLAN_INCOMPLETE');
+    else {const risk=Math.abs(Number(plan.entryPrice)-Number(plan.stopLoss));const reward=Math.abs(Number(plan.takeProfit)-Number(plan.entryPrice));if(risk<=0||reward/risk<this.minimumRewardRisk)reasons.push('REWARD_RISK_BELOW_MINIMUM');}
+    const m5Score=Number(m5Decision.confidence?.score),m15Score=Number(m15Decision.confidence?.score);
+    if(!Number.isFinite(m5Score)||!Number.isFinite(m15Score))reasons.push('CONFIDENCE_MISSING');
+    if(reasons.length) return this.persistNoCandidate({symbol,decisionId,m5Decision,m15Decision,reasons});
+    const decision={decisionId,symbol,direction:m5Decision.direction,status:'CANDIDATE',outcome:'CANDIDATE',active:true,timeframeAgreement:true,timeframes:{M5:{direction:m5Decision.direction,candleId:m5Decision.candleId,confidence:m5Decision.confidence},M15:{direction:m15Decision.direction,candleId:m15Decision.candleId,confidence:m15Decision.confidence}},tradePlan:plan,confidence:{M5:m5Decision.confidence,M15:m15Decision.confidence,overall:Math.min(m5Score,m15Score)},strategyEvidence:{M5:m5Decision.strategyEvidence,M15:m15Decision.strategyEvidence},configVersion:this.configVersion,executionMode:'PAPER',createdAt:new Date().toISOString(),rejectionReasons:[]};
+    const active=await this.activeCandidateRepository?.getActiveCandidate?.(symbol);if(active?.active===true)return this.persistNoCandidate({symbol,decisionId,m5Decision,m15Decision,reasons:['ACTIVE_CANDIDATE_ALREADY_EXISTS']});
+    try{return await this.decisionsRepository.saveDecision(decision);}catch(error){if(error.code==='ACTIVE_CANDIDATE_EXISTS')return this.persistNoCandidate({symbol,decisionId,m5Decision,m15Decision,reasons:['ACTIVE_CANDIDATE_ALREADY_EXISTS']});throw error;}
   }
-
-  async coordinate({ symbol, m5Decision, m15Decision }) {
-    if (!symbol || !m5Decision || !m15Decision) throw new Error('Symbol, M5 decision and M15 decision are required.');
-    if (m5Decision.timeframe !== 'M5' || m15Decision.timeframe !== 'M15') throw new Error('Invalid timeframe decision inputs.');
-    if (m5Decision.symbol !== symbol || m15Decision.symbol !== symbol) throw new Error('Decision symbols do not match.');
-    if (!m5Decision.candleId || !m15Decision.candleId) throw new Error('Completed candle IDs are required.');
-
-    const decisionId = this.createStableDecisionId({ symbol, m5CandleId: m5Decision.candleId, m15CandleId: m15Decision.candleId });
-    if (this.inFlight.has(decisionId)) return this.inFlight.get(decisionId);
-    const operation = this.processDecision({ symbol, m5Decision, m15Decision, decisionId });
-    this.inFlight.set(decisionId, operation);
-    try { return await operation; }
-    finally { this.inFlight.delete(decisionId); }
-  }
-
-  async processDecision({ symbol, m5Decision, m15Decision, decisionId }) {
-    if (m5Decision.status !== 'CANDIDATE' || m15Decision.status !== 'CANDIDATE') {
-      return this.persistNoCandidate({ symbol, decisionId, m5Decision, m15Decision, reason: 'TIMEFRAME_DID_NOT_PRODUCE_CANDIDATE' });
-    }
-    if ((m5Decision.outcome && m5Decision.outcome !== 'CANDIDATE_PROPOSAL') ||
-        (m15Decision.outcome && m15Decision.outcome !== 'CANDIDATE_PROPOSAL')) {
-      return this.persistNoCandidate({ symbol, decisionId, m5Decision, m15Decision, reason: 'INVALID_PROPOSAL_STATE' });
-    }
-    if (m5Decision.direction !== m15Decision.direction) {
-      return this.persistNoCandidate({ symbol, decisionId, m5Decision, m15Decision, reason: 'TIMEFRAME_DIRECTION_DISAGREEMENT' });
-    }
-    if (!['BUY', 'SELL'].includes(m5Decision.direction)) {
-      return this.persistNoCandidate({ symbol, decisionId, m5Decision, m15Decision, reason: 'INVALID_DIRECTION' });
-    }
-
-    // Preserve a complete M5 trade plan when supplied. The BrainEngine remains
-    // responsible for blocking execution when no validated plan is available.
-    const tradePlan = getTradePlan(m5Decision);
-
-    if (this.decisionsRepository?.getDecision) {
-      const existing = await this.decisionsRepository.getDecision(symbol, decisionId);
-      if (existing) return existing;
-    }
-    if (this.activeCandidateRepository) {
-      const existing = await this.activeCandidateRepository.getActiveCandidate(symbol);
-      if (existing) return this.persistNoCandidate({ symbol, decisionId, m5Decision, m15Decision, reason: 'ACTIVE_CANDIDATE_ALREADY_EXISTS' });
-    }
-
-    const decision = {
-      schemaVersion: 1,
-      decisionId,
-      symbol,
-      direction: m5Decision.direction,
-      status: 'CANDIDATE',
-      outcome: 'CANDIDATE',
-      timeframeAgreement: true,
-      timeframes: {
-        M5: { direction: m5Decision.direction, candleId: m5Decision.candleId, confidence: m5Decision.confidence },
-        M15: { direction: m15Decision.direction, candleId: m15Decision.candleId, confidence: m15Decision.confidence }
-      },
-      strategyEvidence: { M5: m5Decision.strategyEvidence, M15: m15Decision.strategyEvidence },
-      confidence: { M5: m5Decision.confidence, M15: m15Decision.confidence },
-      ...(tradePlan ? { tradePlan, ...tradePlan } : {}),
-      rejectionReasons: [],
-      createdAt: new Date().toISOString(),
-      mode: 'PAPER'
-    };
-
-    if (this.decisionsRepository) {
-      if (typeof this.decisionsRepository.saveDecision !== 'function') throw new Error('Decisions repository must implement saveDecision().');
-      await this.decisionsRepository.saveDecision(decision);
-    }
-    return decision;
-  }
-
-  async rejectCandidate({ symbol, decisionId, reasons = [] } = {}) {
-    if (!symbol || !decisionId) throw new Error('symbol and decisionId are required to reject a candidate.');
-    if (typeof this.decisionsRepository?.rejectCandidate !== 'function') {
-      throw new Error('Decisions repository must implement rejectCandidate().');
-    }
-    return this.decisionsRepository.rejectCandidate({
-      symbol,
-      decisionId,
-      reasons: Array.isArray(reasons) && reasons.length ? reasons : ['PAPER_RISK_OR_SIMULATION_REJECTED']
-    });
-  }
-
-  async persistNoCandidate({ symbol, decisionId, m5Decision, m15Decision, reason }) {
-    const decision = {
-      schemaVersion: 1,
-      decisionId,
-      symbol,
-      direction: 'NONE',
-      status: 'NO_CANDIDATE',
-      outcome: 'NO_CANDIDATE',
-      timeframeAgreement: false,
-      timeframes: {
-        M5: { direction: m5Decision.direction, candleId: m5Decision.candleId },
-        M15: { direction: m15Decision.direction, candleId: m15Decision.candleId }
-      },
-      strategyEvidence: { M5: m5Decision.strategyEvidence ?? [], M15: m15Decision.strategyEvidence ?? [] },
-      confidence: { M5: m5Decision.confidence ?? null, M15: m15Decision.confidence ?? null },
-      rejectionReasons: [reason],
-      createdAt: new Date().toISOString(),
-      mode: 'PAPER'
-    };
-    if (this.decisionsRepository) {
-      if (typeof this.decisionsRepository.saveDecision !== 'function') throw new Error('Decisions repository must implement saveDecision().');
-      await this.decisionsRepository.saveDecision(decision);
-    }
-    return decision;
+  async persistNoCandidate({symbol,decisionId,m5Decision,m15Decision,reasons}) {
+    const record={decisionId,symbol,direction:'NONE',status:'NO_CANDIDATE',outcome:'ANALYSIS_ONLY',timeframeAgreement:false,timeframes:{M5:{direction:m5Decision.direction,candleId:m5Decision.candleId},M15:{direction:m15Decision.direction,candleId:m15Decision.candleId}},confidence:{M5:m5Decision.confidence||null,M15:m15Decision.confidence||null},strategyEvidence:{M5:m5Decision.strategyEvidence||[],M15:m15Decision.strategyEvidence||[]},configVersion:this.configVersion,executionMode:'PAPER',rejectionReasons:reasons,createdAt:new Date().toISOString()};
+    return this.decisionsRepository.saveDecision(record);
   }
 }
-
 export default DecisionCoordinator;

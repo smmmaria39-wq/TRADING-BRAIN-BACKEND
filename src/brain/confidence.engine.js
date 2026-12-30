@@ -1,120 +1,31 @@
 // ===============================================
 // File: src/brain/confidence.engine.js
-// Purpose: Calculates documented evidence-based confidence scores
+// Purpose: Calculate complete, evidence-backed confidence scores.
 // ===============================================
-
 export class ConfidenceEngine {
- constructor({ weights, calculationVersion } = {}) {
-  if (!weights || typeof weights !== 'object') {
-   throw new Error(
-    'Confidence weights must be explicitly configured.'
-   );
+  constructor({ weights, calculationVersion = '1.0', requiredComponents = Object.keys(weights || {}) } = {}) {
+    if (!weights || typeof weights !== 'object' || !Object.keys(weights).length) throw new Error('Confidence weights must be explicitly configured.');
+    if (!calculationVersion.trim()) throw new Error('Confidence calculation version is required.');
+    const values = Object.values(weights);
+    if (values.some(v => !Number.isFinite(v) || v < 0) || Math.abs(values.reduce((a,b)=>a+b,0)-1) > 1e-9) throw new Error('Confidence weights must be finite, non-negative and total 1.');
+    if (!Array.isArray(requiredComponents) || requiredComponents.some(k => !Object.hasOwn(weights,k))) throw new Error('Required confidence components must exist in the weight map.');
+    this.weights = Object.freeze({...weights});
+    this.requiredComponents = Object.freeze([...requiredComponents]);
+    this.calculationVersion = calculationVersion;
   }
-  
-  if (
-   typeof calculationVersion !== 'string' ||
-   !calculationVersion.trim()
-  ) {
-   throw new Error(
-    'Confidence calculation version is required.'
-   );
+  calculate(evidence) {
+    if (!Array.isArray(evidence)) throw new Error('Confidence evidence must be an array.');
+    const byName = new Map();
+    for (const item of evidence) {
+      if (!item || typeof item.name !== 'string' || !Object.hasOwn(this.weights,item.name)) throw new Error('Unknown confidence evidence component.');
+      if (byName.has(item.name)) throw new Error(`Duplicate confidence evidence: ${item.name}`);
+      if (!Number.isFinite(item.score) || item.score < 0 || item.score > 100) throw new Error(`Evidence score for ${item.name} must be between 0 and 100.`);
+      byName.set(item.name,item.score);
+    }
+    const missing = this.requiredComponents.filter(name => !byName.has(name));
+    if (missing.length) { const error = new Error(`Missing mandatory confidence evidence: ${missing.join(', ')}`); error.code='MISSING_CONFIDENCE_EVIDENCE'; error.missing=missing; throw error; }
+    const breakdown = this.requiredComponents.map(name => ({ name, score: byName.get(name), weight: this.weights[name], weightedContribution: byName.get(name)*this.weights[name] }));
+    return { score: breakdown.reduce((sum,item)=>sum+item.weightedContribution,0), calculationVersion:this.calculationVersion, configVersion:this.calculationVersion, appliedWeight:1, totalConfiguredWeight:1, evidence:breakdown, calculatedAt:new Date().toISOString(), interpretation:'EVIDENCE_SCORE_NOT_A_GUARANTEE' };
   }
-  
-  this.weights = Object.freeze({ ...weights });
-  this.calculationVersion = calculationVersion;
-  
-  const values = Object.values(this.weights);
-  
-  if (
-   values.length === 0 ||
-   values.some(
-    value =>
-    typeof value !== 'number' ||
-    !Number.isFinite(value) ||
-    value < 0
-   )
-  ) {
-   throw new Error('Confidence weights must be non-negative finite numbers.');
-  }
-  
-  const totalWeight = values.reduce(
-   (sum, value) => sum + value,
-   0
-  );
-  
-  if (totalWeight <= 0) {
-   throw new Error('Total confidence weight must be greater than zero.');
-  }
-  
-  this.totalWeight = totalWeight;
- }
- 
- calculate(evidence) {
-  if (!Array.isArray(evidence) || evidence.length === 0) {
-   throw new Error('Confidence evidence must be a non-empty array.');
-  }
-  
-  let weightedScore = 0;
-  let appliedWeight = 0;
-  
-  const breakdown = [];
-  const seenEvidence = new Set();
-  
-  for (const item of evidence) {
-   if (!item || typeof item !== 'object') {
-    throw new Error('Invalid confidence evidence item.');
-   }
-   
-   const { name, score } = item;
-   
-   if (!Object.hasOwn(this.weights, name)) {
-    throw new Error(`Unconfigured confidence evidence: ${name}`);
-   }
-   
-   if (
-    typeof score !== 'number' ||
-    !Number.isFinite(score) ||
-    score < 0 ||
-    score > 100
-   ) {
-    throw new Error(
-     `Evidence score for ${name} must be between 0 and 100.`
-    );
-   }
-   
-   if (seenEvidence.has(name)) {
-    throw new Error(`Duplicate confidence evidence: ${name}`);
-   }
-   seenEvidence.add(name);
-
-   const weight = this.weights[name];
-   
-   weightedScore += score * weight;
-   appliedWeight += weight;
-   
-   breakdown.push({
-    name,
-    score,
-    weight,
-    weightedContribution: score * weight
-   });
-  }
-  
-  if (appliedWeight <= 0) {
-   throw new Error('No configured confidence weight was applied.');
-  }
-  
-  return {
-   score: weightedScore / appliedWeight,
-   evidenceCount: breakdown.length,
-   calculationVersion: this.calculationVersion,
-   appliedWeight,
-   totalConfiguredWeight: this.totalWeight,
-   evidence: breakdown,
-   calculatedAt: new Date().toISOString(),
-   interpretation: 'EVIDENCE_SCORE_NOT_A_GUARANTEE'
-  };
- }
 }
-
 export default ConfidenceEngine;
