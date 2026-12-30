@@ -214,6 +214,11 @@ function initializeServices() {
     decisionsRepository
   });
 
+  // The Brain pipeline is intentionally not auto-configured with guessed
+  // strategy scores, entry/SL/TP rules, tick economics or risk limits.
+  // MarketAnalysisService records NO_CANDIDATE until an explicitly configured
+  // BrainEngine is injected; the backend remains PAPER-only and fail-closed.
+
   const connectorService = new ConnectorService({
     connectorRepository,
     marketDataRepository,
