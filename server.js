@@ -46,6 +46,33 @@ import AuthenticationService, {
 import { HealthMonitor } from './src/monitoring/health-monitor.js';
 import { BotController } from './src/controls/bot.controller.js';
 
+// PAPER brain components (all execution remains virtual and fail-closed).
+import { PAPER_CONFIG, BRAIN_CONFIG, validateBrainConfig } from './src/config/brain.config.js';
+import { BrainState } from './src/brain/brain.state.js';
+import { BrainEngine } from './src/brain/brain.engine.js';
+import { ConfidenceEngine } from './src/brain/confidence.engine.js';
+import { DecisionEngine } from './src/brain/decision.engine.js';
+import { DecisionCoordinator } from './src/brain/decision.coordinator.js';
+import { StrategyManager } from './src/brain/strategy.manager.js';
+import { StrategyRegistry } from './src/strategies/strategy.registry.js';
+import { TrendStrategy } from './src/strategies/trend.strategy.js';
+import { BreakoutStrategy } from './src/strategies/breakout.strategy.js';
+import { PriceActionStrategy } from './src/strategies/price-action.strategy.js';
+import { ReversalStrategy } from './src/strategies/reversal.strategy.js';
+import { TimeframeManager } from './src/timeframes/timeframe.manager.js';
+import { M5Engine } from './src/timeframes/m5.engine.js';
+import { M15Engine } from './src/timeframes/m15.engine.js';
+import { calculateEMA } from './src/indicators/ema.js';
+import { RiskEngine } from './src/risk/risk.engine.js';
+import { LotSizeManager } from './src/risk/lot-size.manager.js';
+import { DrawdownManager } from './src/risk/drawdown.manager.js';
+import { PositionLimits } from './src/risk/position.limits.js';
+import { StopLossManager } from './src/risk/stop-loss.manager.js';
+import { SafetyGuard } from './src/risk/safety.guard.js';
+import { PaperTradingEngine } from './src/simulation/paper-trading.engine.js';
+import { PositionManager } from './src/simulation/position.manager.js';
+import { SimulatedExecution } from './src/simulation/simulated-execution.js';
+
 // API middleware
 import { apiRateLimiter } from './src/api/middleware/rate-limiter.js';
 import dashboardAuth from './src/api/middleware/dashboard-auth.js';
@@ -178,6 +205,9 @@ function initializeHealthMonitor() {
  * Initializes backend services and dashboard adapters.
  */
 function initializeServices() {
+  validateBrainConfig(PAPER_CONFIG);
+  const healthMonitor = initializeHealthMonitor();
+
   const heartbeatService = new HeartbeatService({
     connectorRepository,
     maxAgeMs: getConnectorHeartbeatMaxAge(),
@@ -208,16 +238,134 @@ function initializeServices() {
     }
   });
 
-  const analysisService = new MarketAnalysisService({
-    marketDataRepository,
-    analysisRepository,
-    decisionsRepository
+  const settingsProvider = { getSettings: readBrainSettings };
+  const timeframeManager = new TimeframeManager({
+    timeframes: BRAIN_CONFIG.timeframes,
+    minimumCandles: { M5: 60, M15: 60 },
+    marketDataRepository
   });
 
-  // The Brain pipeline is intentionally not auto-configured with guessed
-  // strategy scores, entry/SL/TP rules, tick economics or risk limits.
-  // MarketAnalysisService records NO_CANDIDATE until an explicitly configured
-  // BrainEngine is injected; the backend remains PAPER-only and fail-closed.
+  // These feature adapters calculate descriptive values only. They do not
+  // manufacture component confidence scores, price-action signals or trade plans.
+  const analyseFeatures = async ({ candles }) => {
+    const closes = candles.map(c => Number(c.close));
+    const fast = calculateEMA(closes, 20);
+    const slow = calculateEMA(closes, 50);
+    const latest = closes.at(-1);
+    const previous = closes.at(-2);
+    let direction = 'NEUTRAL';
+    if (fast > slow && latest > fast) direction = 'UPTREND';
+    else if (fast < slow && latest < fast) direction = 'DOWNTREND';
+    return {
+      trend: { direction, strength: slow > 0 ? Math.abs(fast - slow) / slow : null },
+      momentum: { direction: latest > previous ? 'POSITIVE' : latest < previous ? 'NEGATIVE' : 'NEUTRAL' },
+      structure: { direction: 'UNCLEAR' },
+      breakout: null,
+      priceAction: { patterns: [] },
+      candles: { patterns: [] },
+      volatility: null,
+      source: 'COMPLETED_CANDLES',
+      confidenceScores: null
+    };
+  };
+  const m5Engine = new M5Engine({ analyser: analyseFeatures, timeframeManager });
+  const m15Engine = new M15Engine({ analyser: analyseFeatures, timeframeManager });
+  const registry = new StrategyRegistry();
+  registry.register('TREND', new TrendStrategy());
+  registry.register('BREAKOUT', new BreakoutStrategy());
+  registry.register('PRICE_ACTION', new PriceActionStrategy());
+  registry.register('REVERSAL', new ReversalStrategy());
+  const strategyManager = new StrategyManager({ registry });
+  const confidenceEngine = new ConfidenceEngine({
+    weights: PAPER_CONFIG.confidence.weights,
+    calculationVersion: PAPER_CONFIG.version
+  });
+  const decisionEngine = new DecisionEngine({
+    confidenceEngine,
+    decisionConfig: {
+      configVersion: PAPER_CONFIG.version,
+      thresholds: PAPER_CONFIG.confidence.thresholds
+    }
+  });
+  const decisionCoordinator = new DecisionCoordinator({
+    decisionsRepository,
+    configVersion: PAPER_CONFIG.version,
+    minimumRewardRisk: PAPER_CONFIG.risk.minimumRewardRisk
+  });
+  const safetyGuard = new SafetyGuard({
+    mode: 'PAPER',
+    controlsProvider: readBrainSettings,
+    readinessCheck: async () => (await healthMonitor.checkReadiness()).ready === true,
+    freshnessCheck: async ({ candidate }) => Boolean(candidate?.symbol),
+    duplicateCheck: async () => false,
+    settingsValidator: async () => (await readBrainSettings()).mode === 'PAPER'
+  });
+  const drawdownManager = new DrawdownManager({
+    maximumDrawdownFraction: null,
+    maximumDailyLossFraction: PAPER_CONFIG.risk.maxDailyDrawdown,
+    pause: async reason => databaseService.update(DB_PATHS.controls, {
+      paused: true, pauseReason: reason, updatedAt: new Date().toISOString()
+    })
+  });
+  const riskEngine = new RiskEngine({
+    mode: 'PAPER', safetyGuard,
+    lotSizeManager: new LotSizeManager({ riskFraction: PAPER_CONFIG.risk.riskPerPosition }),
+    drawdownManager,
+    positionLimits: new PositionLimits({ maxOpenPositions: PAPER_CONFIG.risk.maxOpenPositions, maxPerSymbol: PAPER_CONFIG.risk.maxOpenPositions }),
+    stopLossManager: new StopLossManager(),
+    maxAggregateRisk: PAPER_CONFIG.risk.maxAggregateOpenRisk,
+    maxInstrumentRisk: PAPER_CONFIG.risk.maxRiskPerInstrument,
+    maxTotalMargin: PAPER_CONFIG.risk.maxTotalMarginUsage,
+    maxInstrumentMargin: PAPER_CONFIG.risk.maxInstrumentMarginUsage
+  });
+  const execution = new SimulatedExecution({
+    spreadModel: ({ context }) => {
+      const instrument = context.instrument || {};
+      if (context.symbol === 'XAUUSD' && Number.isFinite(instrument.pointSize)) return PAPER_CONFIG.execution.fallback.gold.maxSpreadPoints * instrument.pointSize;
+      if (Number.isFinite(instrument.pipSize)) return (context.symbol === 'EURUSD' || context.symbol === 'GBPUSD' ? PAPER_CONFIG.execution.fallback.majorForex.maxSpreadPips : PAPER_CONFIG.execution.fallback.minorForex.maxSpreadPips) * instrument.pipSize;
+      throw new Error('Instrument pip/point conversion metadata is unavailable.');
+    },
+    slippageModel: ({ context }) => {
+      const instrument = context.instrument || {};
+      if (context.symbol === 'XAUUSD' && Number.isFinite(instrument.pointSize)) return PAPER_CONFIG.execution.fallback.gold.slippagePoints * instrument.pointSize;
+      if (Number.isFinite(instrument.pipSize)) return (context.symbol === 'EURUSD' || context.symbol === 'GBPUSD' ? PAPER_CONFIG.execution.fallback.majorForex.slippagePips : PAPER_CONFIG.execution.fallback.minorForex.slippagePips) * instrument.pipSize;
+      throw new Error('Instrument pip/point conversion metadata is unavailable.');
+    },
+    commissionModel: ({ symbol }) => {
+      const value = PAPER_CONFIG.execution.commissionByInstrument[symbol];
+      if (!Number.isFinite(value)) throw new Error(`Commission is not configured for ${symbol}.`);
+      return value;
+    },
+    swapModel: ({ symbol, rollover }) => {
+      if (!rollover) return 0;
+      const value = PAPER_CONFIG.execution.swapByInstrument[symbol];
+      if (!Number.isFinite(value)) throw new Error(`Rollover swap is not configured for ${symbol}.`);
+      return value;
+    }
+  });
+  const positionManager = new PositionManager({ repository: tradesRepository });
+  const virtualAccount = {
+    snapshot: async () => {
+      const account = await tradesRepository.getVirtualAccount();
+      if (!account || account.mode !== 'PAPER') throw new Error('A configured PAPER virtual account is required.');
+      return account;
+    }
+  };
+  const paperTradingEngine = new PaperTradingEngine({
+    mode: 'PAPER', safetyGuard, riskEngine, execution, positionManager, virtualAccount
+  });
+  const brainState = new BrainState();
+  const brainEngine = new BrainEngine({
+    state: brainState, timeframeManager, m5Engine, m15Engine,
+    strategyManager, decisionEngine, decisionCoordinator, riskEngine,
+    paperTradingEngine, settingsProvider, healthMonitor,
+    accountProvider: async () => tradesRepository.getVirtualAccount(),
+    positionsProvider: async () => tradesRepository.listPositions({ status: 'OPEN', limit: 500 }),
+    controlsProvider: readBrainSettings
+  });
+  const analysisService = new MarketAnalysisService({
+    marketDataRepository, analysisRepository, decisionsRepository, brainEngine
+  });
 
   const connectorService = new ConnectorService({
     connectorRepository,
@@ -403,21 +551,6 @@ function initializeServices() {
   // -----------------------------------------------
 
   const decisionsService = Object.freeze({
-    async getPendingDecisions({ connectorId, symbol = null, limit = 50 } = {}) {
-      const symbols = symbol ? [String(symbol).toUpperCase()] : SUPPORTED_INSTRUMENTS;
-      if (symbols.some(item => !SUPPORTED_INSTRUMENTS.includes(item))) {
-        throw Object.assign(new Error('Unsupported decision symbol.'), { status: 400, code: 'UNSUPPORTED_SYMBOL' });
-      }
-      return decisionsRepository.listPendingDecisions({ symbols, connectorId, limit });
-    },
-
-    async acknowledgeDecision({ connectorId, symbol, decisionId, status = 'RECEIVED' } = {}) {
-      if (!SUPPORTED_INSTRUMENTS.includes(String(symbol || '').toUpperCase())) {
-        throw Object.assign(new Error('Unsupported decision symbol.'), { status: 400, code: 'UNSUPPORTED_SYMBOL' });
-      }
-      return decisionsRepository.acknowledgeDecision({ connectorId, symbol, decisionId, status });
-    },
-
     async listDecisions({ query = {} } = {}) {
       const limit = Math.min(
         Math.max(Number(query.limit) || 100, 1),
@@ -445,6 +578,18 @@ function initializeServices() {
             .localeCompare(String(a.recordedAt || ''))
         )
         .slice(0, limit);
+    },
+
+    async getPendingDecisions({ connectorId, symbol = null, limit = 50 } = {}) {
+      const symbols = symbol ? [String(symbol).toUpperCase()] : SUPPORTED_INSTRUMENTS;
+      if (!connectorId) throw new Error('Authenticated connector identity is required.');
+      if (symbols.some(item => !SUPPORTED_INSTRUMENTS.includes(item))) throw new Error('Unsupported instrument.');
+      return decisionsRepository.listPendingDecisions({ symbols, connectorId, limit });
+    },
+
+    async acknowledgeDecision({ connectorId, symbol, decisionId, status } = {}) {
+      if (!connectorId) throw new Error('Authenticated connector identity is required.');
+      return decisionsRepository.acknowledgeDecision({ connectorId, symbol, decisionId, status });
     }
   });
 
@@ -611,8 +756,6 @@ function initializeServices() {
   // Health and control services
   // -----------------------------------------------
 
-  const healthMonitor = initializeHealthMonitor();
-
   const botController = new BotController({
     readinessCheck: async () => {
       const result = await healthMonitor.checkReadiness();
@@ -635,6 +778,7 @@ function initializeServices() {
     settings: settingsService,
 
     healthMonitor,
+    brainEngine,
     botController
   });
 }
