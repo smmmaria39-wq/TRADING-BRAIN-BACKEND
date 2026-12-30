@@ -1,27 +1,20 @@
-
 # TRADING_BRAIN
 
-**PAPER-only market analysis and virtual trading simulation backend.**
+**PAPER-only market analysis, historical replay framework and virtual trading backend.**
 
-TRADING_BRAIN is the backend service for the MT5 market-data connector and the separate web dashboard.
+TRADING_BRAIN is the backend service for the MT5 market-data connector and the separate web dashboard. It runs on Node.js and Express, is deployed on Railway, and uses Firebase Realtime Database through Firebase Admin.
 
-It runs on Node.js and Express, is deployed on Railway, and uses Firebase Realtime Database through Firebase Admin.
+> **Operating boundary:** This project is documented and configured for PAPER simulation only. The MT5 connector transports market data and account/connection status. It must not place live broker orders.
 
----
+## 1. Current operating boundaries
 
-## 1. Operating boundaries
-
-The backend is restricted to PAPER mode.
-
-- Supported instruments: EURUSD, GBPUSD and XAUUSD.
-- Required timeframes: M5 and M15.
-- M5 and M15 conclusions must agree before a candidate is confirmed.
-- Only completed candles are analysed.
-- Maximum one active candidate per instrument.
-- Virtual balances and positions remain separate from real broker accounts.
-- The MT5 connector transports market data and status; it does not execute broker orders.
-
-The backend must reject unsupported operating modes.
+- Operating mode: `PAPER` only.
+- Supported instruments and timeframes are controlled by the existing configuration and allowlist.
+- Only completed, validated market candles should be used for analysis and replay.
+- M5/M15 confirmation must follow the configured timeframe rules.
+- Virtual balances, positions and simulated trade history must remain separate from broker account records.
+- Missing instrument economics, tick values, contract sizes, currency conversion, spread/slippage assumptions, strategy scoring or risk configuration must cause a safe rejection/NO_TRADE. Do not guess these values.
+- Historical replay must process candles chronologically and must not expose future candles to a decision made on an earlier candle.
 
 ## 2. Technology
 
@@ -32,9 +25,7 @@ The backend must reject unsupported operating modes.
 - Railway
 - Node.js built-in test runner
 
-## 3. Installation
-
-Clone or download the backend repository.
+## 3. Installation and commands
 
 Install dependencies:
 
@@ -42,47 +33,43 @@ Install dependencies:
 npm install
 ```
 
-Run the backend locally:
+Run locally:
 
 ```bash
 npm start
 ```
 
-Run the tests:
+Run tests:
 
 ```bash
 npm test
 ```
 
-Check the server syntax:
+Check the server entry-point syntax:
 
 ```bash
 npm run check
 ```
 
+The `check` script checks `server.js` only; it is not a substitute for checking every changed module or running the tests.
+
 ## 4. Environment configuration
 
-Create your private `.env` file using the environment variable names in `.env.example`.
+Create a private `.env` file using the variable names documented in `.env.example`.
 
-Production requires:
+Production requires the existing environment configuration, including:
 
-- APP_NAME
-- NODE_ENV
-- PORT
-- FIREBASE_PROJECT_ID
-- FIREBASE_DATABASE_URL
-- FIREBASE_CLIENT_EMAIL
-- FIREBASE_PRIVATE_KEY
-- CONNECTOR_API_SECRET
-- DASHBOARD_USERNAME
-- DASHBOARD_PASSWORD_HASH
-- ALLOWED_ORIGINS
-
-Other supported settings include:
-
-- DEFAULT_MODE
-- DEFAULT_TIMEFRAMES
-- LOG_LEVEL
+- `APP_NAME`
+- `NODE_ENV`
+- `PORT`
+- `FIREBASE_PROJECT_ID`
+- `FIREBASE_DATABASE_URL`
+- `FIREBASE_CLIENT_EMAIL`
+- `FIREBASE_PRIVATE_KEY`
+- `CONNECTOR_API_SECRET`
+- `DASHBOARD_USERNAME`
+- `DASHBOARD_PASSWORD_HASH`
+- `ALLOWED_ORIGINS`
 
 The production environment must use:
 
@@ -94,77 +81,88 @@ DEFAULT_TIMEFRAMES=M5,M15
 
 Never commit `.env` or expose Firebase private keys, connector secrets or dashboard credentials.
 
-## 5. Starting the backend
+## 5. Startup and health
 
-The application starts through:
+Start the service with:
 
 ```bash
 npm start
 ```
 
-Railway uses:
+Railway starts it with:
 
 ```bash
 npm run start:production
 ```
 
-Startup performs the following operations:
+Startup initializes configuration, Firebase Admin, the Realtime Database connection, API services and the HTTP listener. A successful startup log confirms that the service started; it does **not** prove that a complete market-data-to-decision-to-simulation lifecycle is functioning.
 
-1. Validates the environment.
-2. Rejects unsupported operating modes.
-3. Initializes Firebase Admin.
-4. Verifies Realtime Database connectivity.
-5. Records the backend startup status.
-6. Creates the Express application.
-7. Starts listening on the configured Railway port.
-8. Displays the successful startup message.
-
-The backend must not announce successful startup before the HTTP server is listening.
-
-## 6. Health endpoints
-
-Public service health:
+Health endpoints:
 
 ```text
 GET /health
-```
-
-API health:
-
-```text
 GET /api/v1/health
 ```
 
-The Railway health-check endpoint is:
+Railway health-check path:
 
 ```text
 /health
 ```
 
-## 7. API route groups
+## 6. API route groups
 
 All API routes use the `/api/v1` prefix.
 
-| Route | Responsibility |
+| Route group | Responsibility |
 |---|---|
 | `/health` | Backend health |
-| `/connector` | Connector registration and heartbeat |
+| `/connector` | Connector registration, market-data transport and heartbeat |
 | `/market` | Market candle data |
-| `/analysis` | Analysis information |
+| `/analysis` | Market analysis information |
 | `/decisions` | Decision records |
 | `/trades` | Simulated trade records |
 | `/account` | Virtual account |
-| `/analytics` | Simulation analytics |
+| `/analytics` | Simulation and performance analytics |
 | `/dashboard` | Dashboard overview |
 | `/settings` | Backend settings |
 
-Authentication and validation requirements apply to the relevant endpoints.
+Authentication and request validation apply to the relevant endpoints.
 
-## 8. Database
+## 7. Brain and simulation flow
 
-Firebase Realtime Database is accessed through Firebase Admin on the backend only.
+The intended PAPER workflow is:
 
-The documented database structure includes:
+1. Receive authenticated connector data.
+2. Validate symbol, timeframe, candle chronology, OHLC relationships, completeness, freshness and quote data.
+3. Store valid market data using the existing database repositories.
+4. Analyse completed M5/M15 data and evaluate configured strategy evidence.
+5. Produce `BUY`, `SELL` or `NO_TRADE` only when required evidence and configuration are present.
+6. Apply account, position, exposure, drawdown and safety checks.
+7. Persist the decision and its evidence.
+8. If a valid, fully configured candidate passes all safety gates, simulate it in the virtual account.
+9. Mark virtual positions from subsequent market data, evaluate configured exit rules, update the virtual account and persist closed-trade and analytics records.
+
+The workflow above describes the intended architecture, not a claim that every stage has been verified end-to-end. In particular, the server wiring, strategy scoring/configuration, position lifecycle and historical replay integration must be tested together before treating the system as operational.
+
+## 8. Historical market replay
+
+The historical replay framework is intended to:
+
+- Load historical candles over a defined symbol/timeframe/date range.
+- Validate candles and enforce chronological ordering.
+- Reject duplicate, malformed, incomplete or out-of-order inputs.
+- Evaluate each candle using only information available up to that candle.
+- Use PAPER simulated execution rather than broker order placement.
+- Record equity and performance statistics from the simulated account.
+
+A replay framework or passing unit tests do not establish historical profitability. A credible backtest also requires explicit strategy parameters, instrument metadata, spread, commission, slippage, swap/financing assumptions, session rules and deterministic entry/exit rules. Results should identify the exact dataset and assumptions used.
+
+## 9. Firebase data and recovery
+
+Firebase Realtime Database is accessed through Firebase Admin on the backend only. Existing canonical paths are defined by `src/database/database.schema.js` and must be reused rather than creating duplicate roots.
+
+The documented structure includes:
 
 ```text
 system/
@@ -207,45 +205,9 @@ logs/
 notifications/
 ```
 
-Use the canonical database schema and repository modules when accessing these paths.
+Repository safeguards are intended to support validation, duplicate prevention, historical retrieval and virtual-account recovery/reconciliation. These safeguards still require integration tests against the actual Railway Firebase project, including restart/recovery scenarios and concurrent writes.
 
-Do not introduce undocumented duplicate database paths.
-
-## 9. Railway deployment
-
-1. Push the backend repository to your Git provider.
-2. Create a Railway project.
-3. Connect the repository.
-4. Add all required production environment variables.
-5. Ensure the Node.js version is compatible with the package configuration.
-6. Deploy the application.
-7. Check the Railway deployment logs.
-
-Railway uses:
-
-```bash
-npm ci
-```
-
-to install the locked dependency tree and:
-
-```bash
-npm run start:production
-```
-
-to start the backend.
-
-The health-check path is `/health`.
-
-After successful startup, Railway logs should display:
-
-```text
-BOT HAS SUCCESSFULLY STARTED
-```
-
-This confirms backend startup, not that the analysis engine is already processing market data.
-
-## 10. Testing
+## 10. Testing and validation
 
 Run:
 
@@ -253,25 +215,28 @@ Run:
 npm test
 ```
 
-The test groups cover:
+The test suite uses Node's built-in test runner and local fixtures/mocks. It covers selected Brain, market-analysis, strategy/timeframe, risk, account and simulation behaviours.
 
-- Brain orchestration and decisions.
-- Completed-candle selection and timeframe agreement.
-- Strategy validation and outputs.
-- Risk gates.
-- Virtual account balance and equity.
-- Paper simulation and recovery.
+Interpret results carefully:
 
-Do not deploy while required tests are failing.
+- Passing unit tests confirm only the tested code paths and fixtures.
+- They do not prove the entire production lifecycle.
+- They do not constitute a historical backtest using a verified market dataset.
+- They do not prove Railway/Firebase recovery under production conditions.
+- They do not certify profitability or broker execution.
+
+Before deployment, run the complete test suite on the exact combined project, perform module syntax checks, and test the full PAPER workflow using a controlled historical dataset and a non-production Firebase environment.
 
 ## 11. Operational safety
 
 - Keep the backend in PAPER mode.
-- Do not add live broker execution functions.
-- Never expose private credentials in logs.
-- Validate connector data before persistence.
+- Do not add live broker execution to this project.
+- Treat the connector as a data bridge, not a decision engine.
+- Never expose credentials in logs or source control.
+- Reject stale, malformed, conflicting or incomplete market data.
+- Reject candidates when required strategy evidence, instrument metadata or risk configuration is missing.
+- Keep virtual account data separate from broker account data.
 - Preserve decision and simulation audit history.
-- Keep Firebase Admin credentials exclusively on the backend.
 - Use graceful shutdown when Railway stops or restarts the service.
 
 ---
