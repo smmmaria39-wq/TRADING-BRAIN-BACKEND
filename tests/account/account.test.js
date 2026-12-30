@@ -60,3 +60,8 @@ test('account manager initializes and persists a separate 10 USD virtual account
   assert.equal(account.equity, 10);
   assert.equal(stored.accountId, 'virtual');
 });
+
+test('account manager rejects a persisted non-PAPER account during recovery', async () => {
+  const manager=new AccountManager({repository:{async getVirtualAccount(){return {...accountFixture(),mode:'LIVE'};}},initialBalance:10,currency:'USD'});
+  await assert.rejects(manager.initialize(),/non-PAPER/);
+});
