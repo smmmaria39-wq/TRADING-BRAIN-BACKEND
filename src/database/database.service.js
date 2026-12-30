@@ -1,16 +1,14 @@
-// ===============================================
-// File: src/database/database.service.js
-// Purpose: Shared RTDB access wrapper with consistent errors and atomic operations.
-// ===============================================
+// Shared RTDB wrapper with path validation, consistent errors and atomic operations.
 import { getDatabase } from './firebase.js';
-const wrap = async (operation, action) => { try { return await action(); } catch (error) { const wrapped = new Error(`Database ${operation} failed: ${error.message}`); wrapped.cause = error; wrapped.code = error.code || 'DATABASE_ERROR'; throw wrapped; } };
-export const databaseService = Object.freeze({
-  async get(path) { return wrap('read', async () => (await getDatabase().ref(path).get()).val()); },
-  async set(path, value) { return wrap('write', async () => { await getDatabase().ref(path).set(value); return value; }); },
-  async update(path, value) { return wrap('update', async () => { await getDatabase().ref(path).update(value); return value; }); },
-  async remove(path) { return wrap('delete', async () => { await getDatabase().ref(path).remove(); return true; }); },
-  async push(path, value) { return wrap('push', async () => { const ref = getDatabase().ref(path).push(); await ref.set(value); return { key: ref.key, value }; }); },
-  async transaction(path, updater) { return wrap('transaction', async () => { const result = await getDatabase().ref(path).transaction(updater, undefined, false); return { committed: result.committed, value: result.snapshot.val() }; }); },
-  ref(path) { return getDatabase().ref(path); }
+const validatePath=path=>{if(typeof path!=='string'||!path.trim()||path.startsWith('/')||path.endsWith('/')||path.split('/').some(part=>!part||/[.#$\[\]]/.test(part)))throw new TypeError('A valid relative Firebase database path is required.');return path;};
+const wrap=async(operation,action)=>{try{return await action();}catch(error){const wrapped=new Error(`Database ${operation} failed: ${error.message}`);wrapped.cause=error;wrapped.code=error.code||'DATABASE_ERROR';throw wrapped;}};
+export const databaseService=Object.freeze({
+ async get(path){return wrap('read',async()=>(await getDatabase().ref(validatePath(path)).get()).val());},
+ async set(path,value){if(value===undefined)throw new TypeError('Database value cannot be undefined.');return wrap('write',async()=>{await getDatabase().ref(validatePath(path)).set(value);return value;});},
+ async update(path,value){if(!value||typeof value!=='object'||Array.isArray(value))throw new TypeError('Database update must be an object.');return wrap('update',async()=>{await getDatabase().ref(validatePath(path)).update(value);return value;});},
+ async remove(path){return wrap('delete',async()=>{await getDatabase().ref(validatePath(path)).remove();return true;});},
+ async push(path,value){if(value===undefined)throw new TypeError('Database value cannot be undefined.');return wrap('push',async()=>{const ref=getDatabase().ref(validatePath(path)).push();await ref.set(value);return {key:ref.key,value};});},
+ async transaction(path,updater){if(typeof updater!=='function')throw new TypeError('Transaction updater must be a function.');return wrap('transaction',async()=>{const result=await getDatabase().ref(validatePath(path)).transaction(updater,undefined,false);return {committed:result.committed,value:result.snapshot.val()};});},
+ ref(path){return getDatabase().ref(validatePath(path));}
 });
 export default databaseService;
