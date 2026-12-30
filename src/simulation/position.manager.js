@@ -4,6 +4,10 @@ export class PositionManager {
   async open(input={}) {
     const {symbol,direction,size,entryPrice,stopLoss}=input;
     if(!symbol||!['LONG','SHORT'].includes(direction)||![size,entryPrice,stopLoss].every(Number.isFinite)||size<=0||entryPrice<=0||stopLoss<=0) throw new Error('Invalid virtual position input.');
+    if (input.mode && input.mode !== 'PAPER') throw new Error('Only PAPER virtual positions may be opened.');
+    if (input.decisionId && this.repository.findPositionByDecisionId) { const existing = await this.repository.findPositionByDecisionId(input.decisionId); if (existing) return existing; }
+    if (input.mode && input.mode !== 'PAPER') throw new Error('Only PAPER virtual positions may be opened.');
+    if (input.decisionId && this.repository.findPositionByDecisionId) { const existing = await this.repository.findPositionByDecisionId(input.decisionId); if (existing) return existing; }
     const id=this.idFactory(); if(!id) throw new Error('Position ID generation failed.');
     const position={...input,positionId:id,symbol:String(symbol).toUpperCase(),direction,size,entryPrice,stopLoss,status:'OPEN',mode:'PAPER',openedAt:new Date().toISOString(),updatedAt:new Date().toISOString()};
     await this.repository.savePosition(id,position); return position;

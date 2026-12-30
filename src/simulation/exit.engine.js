@@ -4,10 +4,10 @@ export class ExitEngine {
   evaluate(position,market={}) {
     if(!position||position.status!=='OPEN'||(position.mode&&position.mode!=='PAPER')||!Number.isFinite(market.price)||market.price<=0) throw new Error('An open PAPER position and valid market price are required.');
     const price=market.price;
-    if(Number.isFinite(position.stopLoss) && ((position.direction==='LONG'&&price<=position.stopLoss)||(position.direction==='SHORT'&&price>=position.stopLoss))) return {shouldExit:true,reason:'STOP_LOSS',assumedPrice:price,mode:'PAPER'};
-    if(Number.isFinite(position.takeProfit) && ((position.direction==='LONG'&&price>=position.takeProfit)||(position.direction==='SHORT'&&price<=position.takeProfit))) return {shouldExit:true,reason:'TAKE_PROFIT',assumedPrice:price,mode:'PAPER'};
-    for(const rule of this.rules) { const result=rule(position,market); if(result?.exit===true) return {shouldExit:true,reason:String(result.reason||'CONFIGURED_EXIT_RULE'),assumedPrice:price,mode:'PAPER'}; }
-    return {shouldExit:false,reason:null,assumedPrice:null,mode:'PAPER'};
+    if(Number.isFinite(position.stopLoss) && ((position.direction==='LONG'&&price<=position.stopLoss)||(position.direction==='SHORT'&&price>=position.stopLoss))) return {shouldExit:true,reason:'STOP_LOSS',assumedPrice:price,mode:'PAPER',source:'SIMULATED_MARKET_PRICE'};
+    if(Number.isFinite(position.takeProfit) && ((position.direction==='LONG'&&price>=position.takeProfit)||(position.direction==='SHORT'&&price<=position.takeProfit))) return {shouldExit:true,reason:'TAKE_PROFIT',assumedPrice:price,mode:'PAPER',source:'SIMULATED_MARKET_PRICE'};
+    for(const rule of this.rules) { const result=rule(position,market); if(result?.exit===true) return {shouldExit:true,reason:String(result.reason||'CONFIGURED_EXIT_RULE'),assumedPrice:price,mode:'PAPER',source:'SIMULATED_MARKET_PRICE'}; }
+    return {shouldExit:false,reason:null,assumedPrice:null,mode:'PAPER',source:'SIMULATED_MARKET_PRICE'};
   }
 }
 export default ExitEngine;
