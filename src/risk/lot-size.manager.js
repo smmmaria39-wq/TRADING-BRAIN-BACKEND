@@ -19,11 +19,8 @@ export class LotSizeManager {
     // Prefer broker/instrument economics when explicitly supplied. No guessed contract values.
     const tickSize = Number(instrument.tickSize), tickValuePerLot = Number(instrument.tickValuePerLot);
     let lossPerLot;
-    if (Number.isFinite(tickSize) && tickSize > 0 && Number.isFinite(tickValuePerLot) && tickValuePerLot > 0) {
-      lossPerLot = (distance / tickSize) * tickValuePerLot;
-    } else {
-      lossPerLot = distance * this.config.unitsPerLot;
-    }
+    if (Number.isFinite(tickSize) && tickSize > 0 && Number.isFinite(tickValuePerLot) && tickValuePerLot > 0) lossPerLot = (distance / tickSize) * tickValuePerLot;
+    else lossPerLot = distance * this.config.unitsPerLot;
     if (!Number.isFinite(lossPerLot) || lossPerLot <= 0) return { allowed: false, size: 0, reason: 'INVALID_INSTRUMENT_METADATA' };
 
     const riskBudget = equity * this.config.riskFraction;

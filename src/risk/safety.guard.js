@@ -21,7 +21,7 @@ export class SafetyGuard {
     }
     return { allowed: reasons.length === 0, mode: 'PAPER', reasons };
   }
-  async assertAllowed(context) {
+  async assertAllowed(context = {}) {
     const result = await this.evaluate(context);
     if (!result.allowed) { const error = new Error(`Simulation blocked: ${result.reasons.join(', ')}`); error.code = 'SAFETY_GATE_BLOCKED'; error.reasons = result.reasons; throw error; }
     return result;

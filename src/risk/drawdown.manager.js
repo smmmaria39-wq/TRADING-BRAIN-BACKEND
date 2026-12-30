@@ -26,7 +26,7 @@ export class DrawdownManager {
       if (typeof this.pause !== 'function') throw new Error('Risk limit breached but no pause handler is configured.');
       await this.pause(result.dailyLossBreached ? 'Configured virtual daily-loss limit reached.' : 'Configured virtual-equity drawdown limit reached.');
     }
-    return result;
+    return { ...result, action: result.breached || result.dailyLossBreached ? 'PAUSE_REQUIRED' : 'CONTINUE' };
   }
 }
 export default DrawdownManager;

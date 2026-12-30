@@ -9,7 +9,7 @@ export class ExposureManager {
   }
   evaluate({ positions = [], symbol, proposedExposure } = {}) {
     if (!Array.isArray(positions) || !symbol || !Number.isFinite(proposedExposure) || proposedExposure <= 0) return { allowed: false, currentPortfolioExposure: null, currentSymbolExposure: null, proposedExposure, reasons: ['INVALID_EXPOSURE_INPUT'] };
-    const open = positions.filter(p => p?.status === 'OPEN');
+    const open = positions.filter(p => p?.status === 'OPEN' && (!p.mode || p.mode === 'PAPER'));
     let total = 0, same = 0;
     for (const position of open) {
       const value = Number(position.exposure);

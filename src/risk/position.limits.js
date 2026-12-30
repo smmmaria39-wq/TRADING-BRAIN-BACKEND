@@ -11,7 +11,8 @@ export class PositionLimits {
   }
   evaluate({ positions = [], symbol, activeCandidates = [] } = {}) {
     if (!Array.isArray(positions) || !Array.isArray(activeCandidates) || !symbol) throw new TypeError('Positions, activeCandidates and symbol are required.');
-    const open = positions.filter(p => p?.status === 'OPEN');
+    if (positions.some(p => p?.status === 'OPEN' && p.mode && p.mode !== 'PAPER')) return { allowed: false, reasons: ['NON_PAPER_POSITION_PRESENT'] };
+    const open = positions.filter(p => p?.status === 'OPEN' && (!p.mode || p.mode === 'PAPER'));
     const sameSymbol = open.filter(p => p.symbol === symbol);
     const candidates = activeCandidates.filter(c => c?.symbol === symbol && c.active === true);
     const reasons = [];
