@@ -70,3 +70,9 @@ test('position manager supports multiple independently persisted virtual positio
   assert.deepEqual(new Set(positions.map(p => p.positionId)), new Set([first.positionId, second.positionId]));
   assert.ok(positions.every(p => p.mode === 'PAPER' && p.status === 'OPEN'));
 });
+
+test('simulation results calculate drawdown from a chronological equity curve', async () => {
+  const { SimulationResults } = await import('../../src/simulation/simulation.results.js');
+  const result=new SimulationResults().summarizeEquityCurve([{timestamp:1,equity:100},{timestamp:2,equity:90},{timestamp:3,equity:110}]);
+  assert.equal(result.maxDrawdown,10); assert.equal(result.maxDrawdownFraction,0.1); assert.equal(result.endingEquity,110);
+});
