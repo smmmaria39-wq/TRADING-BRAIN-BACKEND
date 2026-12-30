@@ -18,6 +18,8 @@ export class BrainState {
   
   this.pauseReason = null;
   this.lastProcessedCandles = new Map();
+  this.processing = new Map();
+  this.lastProcessedPairs = new Map();
   
   this.lastAnalysisAt = null;
   this.lastError = null;
@@ -74,6 +76,27 @@ export class BrainState {
   return this.getSnapshot();
  }
  
+ beginProcessing(symbol, key) {
+  if (!symbol || !key) throw new Error('Symbol and processing key are required.');
+  if (this.processing.has(symbol)) return false;
+  this.processing.set(symbol, { key, startedAt: new Date().toISOString() });
+  return true;
+ }
+
+ endProcessing(symbol) { return this.processing.delete(symbol); }
+
+ markPairProcessed(symbol, m5CandleId, m15CandleId) {
+  if (!symbol || !m5CandleId || !m15CandleId) throw new Error('Symbol and both candle IDs are required.');
+  const value = { m5CandleId, m15CandleId, processedAt: new Date().toISOString() };
+  this.lastProcessedPairs.set(symbol, value);
+  return value;
+ }
+
+ hasProcessedPair(symbol, m5CandleId, m15CandleId) {
+  const previous = this.lastProcessedPairs.get(symbol);
+  return previous?.m5CandleId === m5CandleId && previous?.m15CandleId === m15CandleId;
+ }
+
  markCandleProcessed(symbol, timeframe, candleId) {
   if (!symbol || !timeframe || !candleId) {
    throw new Error('Symbol, timeframe and candle ID are required.');
@@ -132,9 +155,9 @@ export class BrainState {
    lastAnalysisAt: this.lastAnalysisAt,
    lastError: this.lastError,
    analysisCycleCount: this.analysisCycleCount,
-   lastProcessedCandles: Object.fromEntries(
-    this.lastProcessedCandles
-   )
+   lastProcessedCandles: Object.fromEntries(this.lastProcessedCandles),
+   lastProcessedPairs: Object.fromEntries(this.lastProcessedPairs),
+   processing: Object.fromEntries(this.processing)
   };
  }
 }

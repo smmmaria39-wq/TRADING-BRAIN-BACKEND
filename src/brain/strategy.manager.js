@@ -1,88 +1,42 @@
 // ===============================================
 // File: src/brain/strategy.manager.js
-// Purpose: Selects and invokes registered strategy modules
+// Purpose: Runs the existing StrategyRegistry contract safely.
 // ===============================================
+import { validateStrategyResult } from '../strategies/strategy.validator.js';
 
 export class StrategyManager {
- constructor({ registry, validator }) {
-  if (!registry) {
-   throw new Error('Strategy registry is required.');
-  }
-  
-  if (!validator) {
-   throw new Error('Strategy validator is required.');
-  }
-  
+ constructor({ registry, validator = null, enabledStrategies = null } = {}) {
+  if (!registry) throw new Error('Strategy registry is required.');
   this.registry = registry;
   this.validator = validator;
+  this.enabledStrategies = Array.isArray(enabledStrategies) ? [...enabledStrategies] : null;
  }
- 
  getRegisteredStrategies() {
-  if (typeof this.registry.getEnabledStrategies !== 'function') {
-   throw new Error(
-    'Strategy registry must implement getEnabledStrategies().'
-   );
-  }
-  
-  return this.registry.getEnabledStrategies();
+  if (this.enabledStrategies) return this.enabledStrategies.map(name => ({ name, strategy: this.registry.get(name) }));
+  if (typeof this.registry.getEnabledStrategies === 'function') return this.registry.getEnabledStrategies();
+  if (typeof this.registry.list === 'function' && typeof this.registry.get === 'function') return this.registry.list().map(name => ({ name, strategy: this.registry.get(name) }));
+  throw new Error('Strategy registry must expose getEnabledStrategies() or list()/get().');
  }
- 
  async evaluate(input) {
-  if (!input || typeof input !== 'object') {
-   throw new Error('Strategy input is required.');
-  }
-  
-  const strategies = this.getRegisteredStrategies();
-  
-  if (!Array.isArray(strategies)) {
-   throw new Error('Strategy registry returned an invalid list.');
-  }
-  
+  if (!input || typeof input !== 'object' || !input.symbol || !input.timeframe) throw new Error('Strategy input requires symbol and timeframe.');
+  const registered = this.getRegisteredStrategies();
+  if (!Array.isArray(registered)) throw new Error('Strategy registry returned an invalid list.');
   const results = [];
-  
-  for (const strategy of strategies) {
-   if (
-    !strategy ||
-    typeof strategy.name !== 'string' ||
-    typeof strategy.analyze !== 'function'
-   ) {
-    throw new Error('Invalid registered strategy module.');
+  for (const item of registered) {
+   const name = typeof item?.name === 'string' ? item.name : item?.strategy?.name;
+   const strategy = item?.strategy || item;
+   if (!name || !strategy || (typeof strategy.evaluate !== 'function' && typeof strategy.analyze !== 'function')) throw new Error('Invalid registered strategy module.');
+   const output = await (strategy.evaluate || strategy.analyze).call(strategy, input);
+   const checked = this.validator?.validate
+    ? await this.validator.validate({ strategyName: name, output, input })
+    : validateStrategyResult(output, { strategyName: name });
+   if (checked !== true && checked?.valid !== true) {
+    results.push({ strategy: name, status: 'INVALID', direction: 'NEUTRAL', evidence: [], validationErrors: checked?.errors || ['INVALID_STRATEGY_RESULT'] });
+    continue;
    }
-   
-   const output = await strategy.analyze(input);
-   
-   if (typeof this.validator.validate !== 'function') {
-    throw new Error(
-     'Strategy validator must implement validate().'
-    );
-   }
-   
-   const validation = await this.validator.validate({
-    strategyName: strategy.name,
-    output,
-    input
-   });
-   
-   if (validation !== true && validation?.valid !== true) {
-    throw new Error(
-     `Strategy ${strategy.name} returned invalid output.`
-    );
-   }
-   
-   results.push({
-    strategy: strategy.name,
-    ...output
-   });
+   results.push({ ...output, strategy: name });
   }
-  
-  return {
-   symbol: input.symbol,
-   timeframe: input.timeframe,
-   evaluatedAt: new Date().toISOString(),
-   strategyCount: results.length,
-   results
-  };
+  return { symbol: input.symbol, timeframe: input.timeframe, evaluatedAt: new Date().toISOString(), strategyCount: results.length, results };
  }
 }
-
 export default StrategyManager;

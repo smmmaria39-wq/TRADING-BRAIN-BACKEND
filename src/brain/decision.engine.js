@@ -41,10 +41,15 @@ export class DecisionEngine {
         }
 
         const validResults = strategyResults.filter(result =>
-            result &&
-            result.status === 'VALID' &&
-            ['BUY', 'SELL', 'NEUTRAL'].includes(result.direction)
-        );
+            result && ['VALID', 'SIGNAL'].includes(result.status) &&
+            ['BUY', 'SELL', 'NEUTRAL', 'BULLISH', 'BEARISH'].includes(result.direction)
+        ).map(result => ({
+            ...result,
+            direction: result.direction === 'BULLISH' ? 'BUY' : result.direction === 'BEARISH' ? 'SELL' : result.direction,
+            evidence: (result.evidence || []).map(item => ({
+                ...item, name: item.name || item.type, score: item.score
+            }))
+        }));
 
         const directionalResults = validResults.filter(
             result => result.direction !== 'NEUTRAL'
@@ -97,7 +102,17 @@ export class DecisionEngine {
             });
         }
 
-        const confidence = this.confidenceEngine.calculate(evidence);
+        // Strategy evidence without configured numeric scores is descriptive only.
+        // Never manufacture scores from labels or market direction.
+        if (evidence.some(item => typeof item?.score !== 'number')) {
+            return this.noCandidate({ symbol, timeframe, candleId, createdAt, reason: 'EVIDENCE_SCORE_NOT_CONFIGURED', strategyResults });
+        }
+
+        let confidence;
+        try { confidence = this.confidenceEngine.calculate(evidence); }
+        catch (error) {
+            return this.noCandidate({ symbol, timeframe, candleId, createdAt, reason: `CONFIDENCE_VALIDATION_FAILED:${error.message}`, strategyResults });
+        }
 
         return {
             decisionId: randomUUID(),

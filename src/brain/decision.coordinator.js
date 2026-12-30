@@ -131,6 +131,11 @@ export class DecisionCoordinator {
    });
   }
   
+  if (this.decisionsRepository?.getDecision) {
+   const alreadyRecorded = await this.decisionsRepository.getDecision(symbol, decisionId);
+   if (alreadyRecorded) return alreadyRecorded;
+  }
+
   if (this.activeCandidateRepository) {
    const existing =
     await this.activeCandidateRepository.getActiveCandidate(

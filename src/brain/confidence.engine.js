@@ -58,6 +58,7 @@ export class ConfidenceEngine {
   let appliedWeight = 0;
   
   const breakdown = [];
+  const seenEvidence = new Set();
   
   for (const item of evidence) {
    if (!item || typeof item !== 'object') {
@@ -81,6 +82,11 @@ export class ConfidenceEngine {
     );
    }
    
+   if (seenEvidence.has(name)) {
+    throw new Error(`Duplicate confidence evidence: ${name}`);
+   }
+   seenEvidence.add(name);
+
    const weight = this.weights[name];
    
    weightedScore += score * weight;

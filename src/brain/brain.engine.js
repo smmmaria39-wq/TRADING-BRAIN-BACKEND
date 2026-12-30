@@ -229,6 +229,10 @@ export class BrainEngine {
         const latestM5 = validated.history.M5.at(-1);
         const latestM15 = validated.history.M15.at(-1);
 
+        if (this.state.hasProcessedPair?.(symbol, latestM5.candleId, latestM15.candleId)) {
+            return { status: 'SKIPPED', reason: 'CANDLE_PAIR_ALREADY_PROCESSED' };
+        }
+
         if (latestM5.candleId !== candleId) {
             return {
                 status: 'NO_CANDIDATE',
@@ -327,11 +331,9 @@ export class BrainEngine {
         }
 
         // 9. Record the processed candle after successful processing.
-        this.state.markCandleProcessed(
-            symbol,
-            'M5',
-            candleId
-        );
+        this.state.markCandleProcessed(symbol, 'M5', candleId);
+        this.state.markCandleProcessed(symbol, 'M15', latestM15.candleId);
+        this.state.markPairProcessed?.(symbol, latestM5.candleId, latestM15.candleId);
 
         this.state.recordAnalysis();
 
