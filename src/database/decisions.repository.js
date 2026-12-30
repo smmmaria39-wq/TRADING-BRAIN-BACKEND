@@ -133,6 +133,12 @@ export const decisionsRepository = Object.freeze({
       );
     }
 
+    // Preserve idempotency for an existing decision before reserving a candidate.
+    const alreadySaved = await databaseService.get(
+      paths.decision(record.symbol, record.decisionId)
+    );
+    if (alreadySaved) return alreadySaved;
+
     // Candidate records must pass the atomic uniqueness check.
     if (record.status === 'CANDIDATE') {
       const result = await writeCandidateAtomically(record);
