@@ -21,7 +21,7 @@ function makeCandles(stepMs, count, now = Date.now()) {
   });
 }
 
-test('market analysis persists M5/M15 descriptive snapshots and an analysis-only decision', async () => {
+test('market analysis persists M5/M15 snapshots and explicitly records ANALYSIS_ONLY (not a strategy candidate)', async () => {
   const writes = { analysis: [], decisions: [] };
   const marketDataRepository = {
     async getCandles(_symbol, timeframe) {

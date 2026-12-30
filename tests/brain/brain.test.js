@@ -17,7 +17,7 @@ const validPair = () => ({
   m15Decision: { symbol: 'EURUSD', timeframe: 'M15', candleId: 'm15-1', status: 'CANDIDATE', direction: 'BUY', confidence: 0.8, strategyEvidence: [{ strategy: 'TEST' }] }
 });
 
-test('coordinator persists a candidate only when M5 and M15 agree', async () => {
+test('decision coordinator persists a candidate only when supplied M5 and M15 decisions agree', async () => {
   const saved = [];
   const coordinator = new DecisionCoordinator({ decisionsRepository: { saveDecision: async decision => saved.push(decision) } });
   const result = await coordinator.coordinate(validPair());
