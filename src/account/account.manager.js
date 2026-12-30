@@ -85,6 +85,8 @@ export class AccountManager {
    }
   }
   
+  if (account.mode && account.mode !== 'PAPER') throw new Error('Account manager refuses a non-PAPER account snapshot.');
+  account = { ...account, mode: 'PAPER' };
   assertValidAccount(account);
   
   this.account = structuredClone(account);
