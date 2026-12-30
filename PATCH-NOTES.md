@@ -1,28 +1,43 @@
-# TRADING_BRAIN backend integration patch
+# TRADING_BRAIN — Batch 4 test and documentation updates
 
 ## Updated existing files
-- `server.js`
-- `src/services/connector.service.js`
-- `src/database/connector.repository.js`
-- `src/services/notification.service.js`
 
-## Added files
-- `src/database/analysis.repository.js`
-- `src/services/market-analysis.service.js`
+- `tests/brain/brain.test.js`
 - `tests/brain/market-analysis.service.test.js`
+- `tests/risk/risk.test.js`
+- `tests/account/account.test.js`
+- `tests/simulation/simulation.test.js`
+- `README.md`
+- `PATCH-NOTES.md`
 
-## What this patch changes
-- Adds a real connector list/heartbeat status to the dashboard overview response.
-- Starts descriptive market analysis after MT5 candle batches are stored.
-- Calculates EMA 20/50, RSI 14, MACD 12/26/9, ATR 14 and ADX 14 for completed M5/M15 data.
-- Persists analysis snapshots under `analysis/{symbol}/{timeframe}/{candleId}`.
-- Persists explicit `ANALYSIS_ONLY` / `NO_CANDIDATE` decision audit records. This does not invent candidate signals or execute trades.
-- Adds connector registration and analysis-completed notifications for the Activity page.
-- Returns the analytics response fields expected by the existing dashboard (`summary`, `equityCurve`, `bySymbol`).
-- Provides `GET /api/v1/analysis/:symbol` through the existing analysis route.
+## Test changes
 
-## Important
-- The system remains PAPER-only.
-- The existing strategy/decision and virtual-position engines are not automatically activated by this patch. No live or simulated order is created by the new descriptive analysis service.
-- Existing Firebase records are not deleted or renamed. New analysis records use the existing `analysis` root and existing `decisions/{symbol}` root.
-- Keep all existing Railway environment variables. No new environment variable is required by this patch.
+- Clarified that coordinator tests validate supplied M5/M15 decisions; they do not prove the server constructs the complete Brain lifecycle.
+- Clarified that `MarketAnalysisService` currently stores descriptive analysis and an `ANALYSIS_ONLY` / `NO_CANDIDATE` record; it does not yet reach an active strategy candidate pipeline.
+- Added a $10 virtual-account test proving the minimum simulated size is rejected when its estimated risk exceeds the configured budget.
+- Added a multiple-position persistence test proving separate virtual positions can be stored and retrieved independently.
+- Retained the existing account, risk, simulation and strategy/timeframe checks.
+
+## Documentation changes
+
+- Documented the PAPER-only operating boundary and separation of virtual and broker account records.
+- Documented explicit instrument economics and spread/slippage assumptions; missing required metadata must not be guessed.
+- Documented the $10 minimum-size rejection rule.
+- Corrected the architecture description to state that descriptive analysis is currently `ANALYSIS_ONLY`; full server wiring from Brain Engine through risk and Paper Trading Engine remains incomplete.
+- Distinguished automated fixture-based tests from historical market backtesting and production integration testing.
+
+## Validation scope
+
+The test command is `npm test` (Node's built-in test runner). Syntax checks are run for all seven changed JavaScript/Markdown-adjacent test files where applicable. Test results apply only to the code and fixtures in this package; they do not certify profitability, live trading, broker connectivity or production Firebase behaviour.
+
+## Compatibility
+
+No database roots, API routes, environment variable names or production credentials are intentionally changed by this batch. No new runtime dependency is introduced.
+
+## Remaining limitations
+
+1. `server.js` does not yet wire the complete Brain Engine and Paper Trading Engine lifecycle.
+2. `MarketAnalysisService` remains descriptive and records `ANALYSIS_ONLY` / `NO_CANDIDATE`.
+3. Numerical strategy evidence scoring and end-to-end decision approval still require explicit implementation and tests.
+4. Market-price updates are not yet proven to drive position marking, exits, account reconciliation and dashboard refresh as one integrated lifecycle.
+5. Tests use local fixtures/mocks; historical market backtesting, broker demo testing and production Firebase integration testing have not been performed.
