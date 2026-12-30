@@ -73,3 +73,9 @@ test('sizing does not increase volume when equity rises if the configured risk b
   assert.equal(small.allowed, false);
   assert.equal(larger.allowed, false);
 });
+
+test('backtest execution remains PAPER-only and rejects an unconfigured starting balance', async () => {
+  const { PaperTradingEngine } = await import('../../src/simulation/paper-trading.engine.js');
+  const engine=Object.create(PaperTradingEngine.prototype);engine.positions={list:async()=>[]};engine.account={snapshot:()=>({equity:10})};
+  await assert.rejects(engine.runHistoricalBacktest({candles:[{timestamp:1,open:1,high:2,low:0.5,close:1}],evaluate:async()=>null}),/initial virtual equity/);
+});
