@@ -1,4 +1,3 @@
-
 // ===============================================
 // File: server.js
 // Purpose: Main TRADING_BRAIN backend entry point.
@@ -18,7 +17,10 @@ import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
 
 // Configuration
-import { environment } from './src/config/environment.js';
+import {
+  environment,
+  isExecutionEnabled
+} from './src/config/environment.js';
 
 // Firebase and database
 import { initializeFirebase } from './src/database/firebase.js';
@@ -143,13 +145,17 @@ async function readBrainSettings() {
 
   return {
     ...DEFAULT_SETTINGS,
+
     ...(savedSettings && typeof savedSettings === 'object'
       ? savedSettings
       : {}),
+
     mode: environment.defaultMode,
+
     enabled:
       savedSettings?.enabled === true &&
       controls?.enabled !== false,
+
     paused: controls?.paused === true,
     pauseReason: controls?.pauseReason || null,
     emergencyStop: controls?.emergencyStop === true
@@ -157,22 +163,215 @@ async function readBrainSettings() {
 }
 
 /**
- * Initializes readiness checks.
+ * Select the most recently active connector for the selected runtime mode.
+ * A connector is not considered ready merely because it is registered.
  */
-function initializeHealthMonitor() {
+async function getVerifiedConnector(heartbeatService) {
+  const connectors = await connectorRepository.listConnectors();
+
+  const candidates = (Array.isArray(connectors) ? connectors : [])
+    .filter((connector) =>
+      connector &&
+      connector.disabled !== true &&
+      String(connector.mode || '').toUpperCase() ===
+        environment.defaultMode
+    )
+    .sort((a, b) =>
+      String(b.lastHeartbeatAt || '').localeCompare(
+        String(a.lastHeartbeatAt || '')
+      )
+    );
+
+  for (const connector of candidates) {
+    const heartbeat = await heartbeatService.inspect(
+      connector.connectorId
+    );
+
+    if (
+      heartbeat.online === true &&
+      !['STOPPED', 'DISCONNECTED'].includes(
+        String(connector.terminalStatus || '').toUpperCase()
+      )
+    ) {
+      return {
+        connector,
+        heartbeat
+      };
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Read the account snapshot persisted by ConnectorService and ensure it
+ * belongs to the current mode and the same registered connector.
+ */
+async function getVerifiedBrokerAccount(connector) {
+  if (!connector?.connectorId || !connector?.accountId) {
+    return null;
+  }
+
+  const account = await databaseService.get(
+    `broker_accounts/${connector.connectorId}`
+  );
+
+  if (
+    !account ||
+    account.verified !== true ||
+    account.connectorId !== connector.connectorId ||
+    String(account.accountId) !== String(connector.accountId) ||
+    String(account.mode || '').toUpperCase() !==
+      environment.defaultMode
+  ) {
+    return null;
+  }
+
+  const expectedType =
+    environment.defaultMode === 'LIVE' ? 'REAL' : 'DEMO';
+
+  if (account.accountType !== expectedType) {
+    return null;
+  }
+
+  const receivedAt = Date.parse(account.receivedAt || '');
+
+  if (
+    !Number.isFinite(receivedAt) ||
+    receivedAt <= 0 ||
+    receivedAt > Date.now()
+  ) {
+    return null;
+  }
+
+  return account;
+}
+
+/**
+ * Build readiness from real system state. Risk remains NOT READY until a
+ * production RiskEngine is actually constructed and connected to execution.
+ * This is deliberately fail-closed; do not infer risk readiness from config.
+ */
+function initializeHealthMonitor({
+  heartbeatService,
+  settingsService
+} = {}) {
   return new HealthMonitor({
+    mode: environment.defaultMode,
+    persist: false,
+
     checks: {
       firebase: async () => {
         await databaseService.get(DB_PATHS.systemStatus);
         return true;
       },
 
-      configuredMode: async () => ['PAPER', 'DEMO', 'LIVE'].includes(environment.defaultMode),
-      brokerExecution: async () => {
-        // Connector/account verification is implemented in the later connector
-        // and safety batches. Never report DEMO/LIVE as ready before then.
-        return environment.defaultMode === 'PAPER' || false;
-      }
+      configuredMode: async () =>
+        ['PAPER', 'DEMO', 'LIVE'].includes(
+          environment.defaultMode
+        ),
+
+      connector: async () => {
+        if (environment.defaultMode === 'PAPER') {
+          return true;
+        }
+
+        const verified = await getVerifiedConnector(
+          heartbeatService
+        );
+
+        return verified
+          ? {
+              ok: true,
+              details: {
+                connectorId: verified.connector.connectorId,
+                heartbeatAgeMs: verified.heartbeat.ageMs
+              }
+            }
+          : {
+              ok: false,
+              details: {
+                reason:
+                  'NO_ENABLED_CONNECTOR_WITH_FRESH_HEARTBEAT'
+              }
+            };
+      },
+
+      account: async () => {
+        if (environment.defaultMode === 'PAPER') {
+          return true;
+        }
+
+        const verified = await getVerifiedConnector(
+          heartbeatService
+        );
+
+        if (!verified) {
+          return {
+            ok: false,
+            details: {
+              reason: 'CONNECTOR_NOT_READY'
+            }
+          };
+        }
+
+        const account = await getVerifiedBrokerAccount(
+          verified.connector
+        );
+
+        return account
+          ? {
+              ok: true,
+              details: {
+                accountId: account.accountId,
+                accountType: account.accountType,
+                mode: account.mode
+              }
+            }
+          : {
+              ok: false,
+              details: {
+                reason:
+                  'VERIFIED_MODE_MATCHING_ACCOUNT_SNAPSHOT_MISSING'
+              }
+            };
+      },
+
+      risk: async () => {
+        if (environment.defaultMode === 'PAPER') {
+          return true;
+        }
+
+        // initializeServices currently does not construct/wire a RiskEngine
+        // into a broker command approval pipeline. Never report it as ready.
+        return {
+          ok: false,
+          details: {
+            reason: 'RISK_ENGINE_NOT_WIRED_TO_BROKER_EXECUTION'
+          }
+        };
+      },
+
+      emergencyStop: async () => {
+        const settings = await settingsService.getSettings();
+
+        if (
+          settings.emergencyStop === true ||
+          settings.paused === true
+        ) {
+          return false;
+        }
+
+        // For broker modes, the bot must also be explicitly enabled.
+        return (
+          environment.defaultMode === 'PAPER' ||
+          settings.enabled === true
+        );
+      },
+
+      executionPermission: async () =>
+        environment.defaultMode === 'PAPER' ||
+        isExecutionEnabled(environment.defaultMode)
     }
   });
 }
@@ -272,41 +471,75 @@ function initializeServices() {
         analyticsRepository.getPerformanceSummary(),
         databaseService.get('notifications'),
         connectorRepository.listConnectors(),
-        Promise.all(SUPPORTED_INSTRUMENTS.map(symbol =>
-          decisionsRepository.listDecisions(symbol, 500)
-        )),
-        Promise.all(SUPPORTED_INSTRUMENTS.flatMap(symbol => [
-          analysisRepository.getLatestAnalysis(symbol, 'M5'),
-          analysisRepository.getLatestAnalysis(symbol, 'M15')
-        ]))
+
+        Promise.all(
+          SUPPORTED_INSTRUMENTS.map(symbol =>
+            decisionsRepository.listDecisions(symbol, 500)
+          )
+        ),
+
+        Promise.all(
+          SUPPORTED_INSTRUMENTS.flatMap(symbol => [
+            analysisRepository.getLatestAnalysis(symbol, 'M5'),
+            analysisRepository.getLatestAnalysis(symbol, 'M15')
+          ])
+        )
       ]);
 
-      const positionList = Array.isArray(positions) ? positions : [];
+      const positionList = Array.isArray(positions)
+        ? positions
+        : [];
+
       const decisionList = decisions.flat();
-      const openPositions = positionList.filter(item => item.status === 'OPEN').length;
-      const candidateCount = decisionList.filter(item =>
-        item.status === 'CANDIDATE' && item.active === true
+
+      const openPositions = positionList.filter(
+        item => item.status === 'OPEN'
       ).length;
 
-      const connectorStates = await Promise.all(connectors.map(async item => {
-        const health = await heartbeatService.inspect(item.connectorId);
-        return {
-          ...item,
-          online: health.online,
-          heartbeatAgeMs: health.ageMs,
-          status: health.online ? 'CONNECTED' : 'DISCONNECTED'
-        };
-      }));
+      const candidateCount = decisionList.filter(
+        item =>
+          item.status === 'CANDIDATE' &&
+          item.active === true
+      ).length;
+
+      const connectorStates = await Promise.all(
+        connectors.map(async item => {
+          const health = await heartbeatService.inspect(
+            item.connectorId
+          );
+
+          return {
+            ...item,
+            online: health.online,
+            heartbeatAgeMs: health.ageMs,
+            status: health.online
+              ? 'CONNECTED'
+              : 'DISCONNECTED'
+          };
+        })
+      );
 
       connectorStates.sort((a, b) =>
-        String(b.lastHeartbeatAt || '').localeCompare(String(a.lastHeartbeatAt || ''))
+        String(b.lastHeartbeatAt || '').localeCompare(
+          String(a.lastHeartbeatAt || '')
+        )
       );
 
       const primaryConnector = connectorStates[0] || null;
-      const notificationList = Object.values(notifications || {})
-        .filter(item => item && typeof item === 'object')
-        .sort((a, b) => String(b.createdAt || b.timestamp || '')
-          .localeCompare(String(a.createdAt || a.timestamp || '')))
+
+      const notificationList = Object.values(
+        notifications || {}
+      )
+        .filter(
+          item => item && typeof item === 'object'
+        )
+        .sort((a, b) =>
+          String(
+            b.createdAt || b.timestamp || ''
+          ).localeCompare(
+            String(a.createdAt || a.timestamp || '')
+          )
+        )
         .slice(0, 50);
 
       const analysisTimes = latestAnalyses
@@ -314,56 +547,79 @@ function initializeServices() {
         .map(item => item.evaluatedAt)
         .filter(Boolean)
         .sort();
-      const lastAnalysisAt = analysisTimes.at(-1) || null;
 
-      const backendStatus = systemStatus?.status || 'RUNNING';
-      const connectorStatus = primaryConnector?.status || 'UNKNOWN';
+      const lastAnalysisAt =
+        analysisTimes.at(-1) || null;
+
+      const backendStatus =
+        systemStatus?.status || 'RUNNING';
+
+      const connectorStatus =
+        primaryConnector?.status || 'UNKNOWN';
 
       return {
         mode: environment.defaultMode,
         status: backendStatus,
+
         system: {
           status: backendStatus,
           mode: environment.defaultMode,
           lastAnalysisAt
         },
+
         systemStatus: systemStatus || null,
-        connector: primaryConnector ? {
-          status: connectorStatus,
-          connectorId: primaryConnector.connectorId,
-          version: primaryConnector.version || null,
-          terminalStatus: primaryConnector.terminalStatus || null,
-          lastHeartbeatAt: primaryConnector.lastHeartbeatAt || null,
-          heartbeatAgeMs: primaryConnector.heartbeatAgeMs,
-          online: primaryConnector.online
-        } : {
-          status: 'UNKNOWN',
-          connectorId: null,
-          online: false,
-          lastHeartbeatAt: null
-        },
+
+        connector: primaryConnector
+          ? {
+              status: connectorStatus,
+              connectorId: primaryConnector.connectorId,
+              version: primaryConnector.version || null,
+              terminalStatus:
+                primaryConnector.terminalStatus || null,
+              lastHeartbeatAt:
+                primaryConnector.lastHeartbeatAt || null,
+              heartbeatAgeMs:
+                primaryConnector.heartbeatAgeMs,
+              online: primaryConnector.online
+            }
+          : {
+              status: 'UNKNOWN',
+              connectorId: null,
+              online: false,
+              lastHeartbeatAt: null
+            },
+
         connectors: connectorStates,
         connectorStatus,
+
         metrics: {
           candidates: candidateCount,
           openPositions,
           totalDecisions: decisionList.length
         },
+
         candidateCount,
         openPositions,
         lastAnalysisAt,
+
         controls: {
           enabled: controls?.enabled === true,
           paused: controls?.paused === true,
           pauseReason: controls?.pauseReason || null,
-          emergencyStop: controls?.emergencyStop === true
+          emergencyStop:
+            controls?.emergencyStop === true
         },
+
         account: account || null,
+
         positions: {
           total: positionList.length,
           open: openPositions,
-          closed: positionList.filter(item => item.status === 'CLOSED').length
+          closed: positionList.filter(
+            item => item.status === 'CLOSED'
+          ).length
         },
+
         performance: performance || null,
         recentActivity: notificationList,
         notifications: notificationList,
@@ -378,7 +634,10 @@ function initializeServices() {
 
   const analysisApiService = Object.freeze({
     async getSymbolAnalysis({ params = {}, query = {} } = {}) {
-      return analysisService.getSymbolAnalysis({ params, query });
+      return analysisService.getSymbolAnalysis({
+        params,
+        query
+      });
     }
   });
 
@@ -406,19 +665,62 @@ function initializeServices() {
   // -----------------------------------------------
 
   const decisionsService = Object.freeze({
-    async getPendingDecisions({ connectorId, symbol = null, limit = 50 } = {}) {
-      const symbols = symbol ? [String(symbol).toUpperCase()] : SUPPORTED_INSTRUMENTS;
-      if (symbols.some(item => !SUPPORTED_INSTRUMENTS.includes(item))) {
-        throw Object.assign(new Error('Unsupported decision symbol.'), { status: 400, code: 'UNSUPPORTED_SYMBOL' });
+    async getPendingDecisions({
+      connectorId,
+      symbol = null,
+      limit = 50
+    } = {}) {
+      const symbols = symbol
+        ? [String(symbol).toUpperCase()]
+        : SUPPORTED_INSTRUMENTS;
+
+      if (
+        symbols.some(
+          item => !SUPPORTED_INSTRUMENTS.includes(item)
+        )
+      ) {
+        throw Object.assign(
+          new Error('Unsupported decision symbol.'),
+          {
+            status: 400,
+            code: 'UNSUPPORTED_SYMBOL'
+          }
+        );
       }
-      return decisionsRepository.listPendingDecisions({ symbols, connectorId, limit });
+
+      return decisionsRepository.listPendingDecisions({
+        symbols,
+        connectorId,
+        limit
+      });
     },
 
-    async acknowledgeDecision({ connectorId, symbol, decisionId, status = 'RECEIVED' } = {}) {
-      if (!SUPPORTED_INSTRUMENTS.includes(String(symbol || '').toUpperCase())) {
-        throw Object.assign(new Error('Unsupported decision symbol.'), { status: 400, code: 'UNSUPPORTED_SYMBOL' });
+    async acknowledgeDecision({
+      connectorId,
+      symbol,
+      decisionId,
+      status = 'RECEIVED'
+    } = {}) {
+      if (
+        !SUPPORTED_INSTRUMENTS.includes(
+          String(symbol || '').toUpperCase()
+        )
+      ) {
+        throw Object.assign(
+          new Error('Unsupported decision symbol.'),
+          {
+            status: 400,
+            code: 'UNSUPPORTED_SYMBOL'
+          }
+        );
       }
-      return decisionsRepository.acknowledgeDecision({ connectorId, symbol, decisionId, status });
+
+      return decisionsRepository.acknowledgeDecision({
+        connectorId,
+        symbol,
+        decisionId,
+        status
+      });
     },
 
     async listDecisions({ query = {} } = {}) {
@@ -437,15 +739,19 @@ function initializeServices() {
 
       const results = await Promise.all(
         symbols.map(symbol =>
-          decisionsRepository.listDecisions(symbol, limit)
+          decisionsRepository.listDecisions(
+            symbol,
+            limit
+          )
         )
       );
 
       return results
         .flat()
         .sort((a, b) =>
-          String(b.recordedAt || '')
-            .localeCompare(String(a.recordedAt || ''))
+          String(b.recordedAt || '').localeCompare(
+            String(a.recordedAt || '')
+          )
         )
         .slice(0, limit);
     }
@@ -470,7 +776,9 @@ function initializeServices() {
         status &&
         !['OPEN', 'CLOSED'].includes(status)
       ) {
-        throw new Error('Invalid virtual position status.');
+        throw new Error(
+          'Invalid virtual position status.'
+        );
       }
 
       return tradesRepository.listPositions({
@@ -486,25 +794,76 @@ function initializeServices() {
 
   const analyticsService = Object.freeze({
     async getAnalytics({ query = {} } = {}) {
-      const requestedSymbol = query.symbol && query.symbol !== 'all'
-        ? String(query.symbol).toUpperCase()
-        : null;
-      const period = String(query.period || '30d').toLowerCase();
-      const periodDays = ({ '7d': 7, '30d': 30, '90d': 90 })[period] || 30;
-      const cutoff = Date.now() - periodDays * 24 * 60 * 60 * 1000;
+      const requestedSymbol =
+        query.symbol && query.symbol !== 'all'
+          ? String(query.symbol).toUpperCase()
+          : null;
 
-      const allPositions = await tradesRepository.listPositions({ limit: 5000 });
-      const completed = allPositions.filter(item => {
-        if (!['CLOSED', 'COMPLETED'].includes(item.status)) return false;
-        if (requestedSymbol && String(item.symbol).toUpperCase() !== requestedSymbol) return false;
-        const at = Date.parse(item.closedAt || item.updatedAt || item.createdAt || '');
-        return Number.isFinite(at) && at >= cutoff;
-      }).sort((a, b) => Date.parse(a.closedAt || a.updatedAt || a.createdAt) - Date.parse(b.closedAt || b.updatedAt || b.createdAt));
+      const period = String(
+        query.period || '30d'
+      ).toLowerCase();
 
-      const pnls = completed.map(item => Number(item.realizedPnl ?? item.pnl ?? 0));
+      const periodDays = ({
+        '7d': 7,
+        '30d': 30,
+        '90d': 90
+      })[period] || 30;
+
+      const cutoff =
+        Date.now() - periodDays * 24 * 60 * 60 * 1000;
+
+      const allPositions =
+        await tradesRepository.listPositions({
+          limit: 5000
+        });
+
+      const completed = allPositions
+        .filter(item => {
+          if (
+            !['CLOSED', 'COMPLETED'].includes(item.status)
+          ) {
+            return false;
+          }
+
+          if (
+            requestedSymbol &&
+            String(item.symbol).toUpperCase() !==
+              requestedSymbol
+          ) {
+            return false;
+          }
+
+          const at = Date.parse(
+            item.closedAt ||
+            item.updatedAt ||
+            item.createdAt ||
+            ''
+          );
+
+          return Number.isFinite(at) && at >= cutoff;
+        })
+        .sort((a, b) =>
+          Date.parse(
+            a.closedAt || a.updatedAt || a.createdAt
+          ) -
+          Date.parse(
+            b.closedAt || b.updatedAt || b.createdAt
+          )
+        );
+
+      const pnls = completed.map(
+        item => Number(item.realizedPnl ?? item.pnl ?? 0)
+      );
+
       const wins = pnls.filter(value => value > 0);
       const losses = pnls.filter(value => value < 0);
-      const sum = values => values.reduce((total, value) => total + value, 0);
+
+      const sum = values =>
+        values.reduce(
+          (total, value) => total + value,
+          0
+        );
+
       const netPnl = sum(pnls);
       const grossProfit = sum(wins);
       const grossLoss = Math.abs(sum(losses));
@@ -515,34 +874,71 @@ function initializeServices() {
         completedTrades: completed.length,
         wins: wins.length,
         losses: losses.length,
-        winRate: completed.length ? wins.length / completed.length * 100 : null,
+
+        winRate: completed.length
+          ? wins.length / completed.length * 100
+          : null,
+
         netPnl,
         realizedPnl: netPnl,
-        averagePnl: completed.length ? netPnl / completed.length : null,
-        profitFactor: grossLoss > 0 ? grossProfit / grossLoss : (grossProfit > 0 ? null : 0),
+
+        averagePnl: completed.length
+          ? netPnl / completed.length
+          : null,
+
+        profitFactor:
+          grossLoss > 0
+            ? grossProfit / grossLoss
+            : grossProfit > 0
+              ? null
+              : 0,
+
         maxDrawdownPercent: null,
         currency: 'USD'
       };
 
       let runningPnl = 0;
+
       const equityCurve = completed.map(item => {
-        runningPnl += Number(item.realizedPnl ?? item.pnl ?? 0);
+        runningPnl += Number(
+          item.realizedPnl ?? item.pnl ?? 0
+        );
+
         return {
-          time: item.closedAt || item.updatedAt || item.createdAt,
+          time:
+            item.closedAt ||
+            item.updatedAt ||
+            item.createdAt,
           value: runningPnl
         };
       });
 
-      const symbols = requestedSymbol ? [requestedSymbol] : SUPPORTED_INSTRUMENTS;
+      const symbols = requestedSymbol
+        ? [requestedSymbol]
+        : SUPPORTED_INSTRUMENTS;
+
       const bySymbol = symbols.map(symbol => {
-        const rows = completed.filter(item => String(item.symbol).toUpperCase() === symbol);
-        const values = rows.map(item => Number(item.realizedPnl ?? item.pnl ?? 0));
-        const symbolWins = values.filter(value => value > 0).length;
+        const rows = completed.filter(
+          item =>
+            String(item.symbol).toUpperCase() === symbol
+        );
+
+        const values = rows.map(
+          item => Number(item.realizedPnl ?? item.pnl ?? 0)
+        );
+
+        const symbolWins = values.filter(
+          value => value > 0
+        ).length;
+
         return {
           symbol,
           trades: rows.length,
           netPnl: sum(values),
-          winRate: rows.length ? symbolWins / rows.length * 100 : null
+
+          winRate: rows.length
+            ? symbolWins / rows.length * 100
+            : null
         };
       });
 
@@ -575,7 +971,9 @@ function initializeServices() {
         typeof body !== 'object' ||
         Array.isArray(body)
       ) {
-        throw new TypeError('Settings payload must be an object.');
+        throw new TypeError(
+          'Settings payload must be an object.'
+        );
       }
 
       const allowedKeys = new Set(['enabled']);
@@ -592,7 +990,9 @@ function initializeServices() {
         Object.hasOwn(body, 'enabled') &&
         typeof body.enabled !== 'boolean'
       ) {
-        throw new TypeError('enabled must be a boolean.');
+        throw new TypeError(
+          'enabled must be a boolean.'
+        );
       }
 
       if (Object.hasOwn(body, 'enabled')) {
@@ -614,7 +1014,10 @@ function initializeServices() {
   // Health and control services
   // -----------------------------------------------
 
-  const healthMonitor = initializeHealthMonitor();
+  const healthMonitor = initializeHealthMonitor({
+    heartbeatService,
+    settingsService
+  });
 
   const botController = new BotController({
     readinessCheck: async () => {
@@ -652,6 +1055,7 @@ export function createApp({ services = activeServices } = {}) {
   app.set('trust proxy', 1);
 
   app.locals.services = services || {};
+
   app.locals.dashboardSessionLifetimeMs =
     environment.dashboardSessionLifetimeMs;
 
@@ -727,37 +1131,72 @@ export function createApp({ services = activeServices } = {}) {
   app.use(API_PREFIX, apiRateLimiter);
 
   // Root service information.
-  app.get('/', (req, res) => {
-    res.status(200).json({
-      success: true,
-      application: APP_NAME,
-      service: 'TRADING_BRAIN',
-      mode: environment.defaultMode,
-      readiness: environment.defaultMode === 'PAPER' ? 'PAPER_MODE_SELECTED' : `${environment.defaultMode}_BLOCKED_CONNECTOR_AND_RISK_CHECKS_PENDING`,
-      status: 'RUNNING',
-      message: 'TRADING_BRAIN backend is online.',
-      requestId: req.id
-    });
-  });
+  app.get(
+    '/',
+    asyncHandler(async (req, res) => {
+      const readiness =
+        await app.locals.services.healthMonitor
+          .checkReadiness();
+
+      res.status(200).json({
+        success: true,
+        application: APP_NAME,
+        service: 'TRADING_BRAIN',
+        mode: environment.defaultMode,
+
+        readiness: readiness.ready
+          ? `${environment.defaultMode}_READY`
+          : `${environment.defaultMode}_NOT_READY`,
+
+        readinessDetails: readiness,
+        status: 'RUNNING',
+        message: 'TRADING_BRAIN backend is online.',
+        requestId: req.id
+      });
+    })
+  );
 
   // Railway health check.
-  app.get('/health', (req, res) => {
-    res.status(200).json({
-      success: true,
-      status: 'RUNNING',
-      mode: environment.defaultMode,
-      readiness: environment.defaultMode === 'PAPER' ? 'PAPER_MODE_SELECTED' : `${environment.defaultMode}_BLOCKED_CONNECTOR_AND_RISK_CHECKS_PENDING`,
-      executionAvailable: false,
+  app.get(
+    '/health',
+    asyncHandler(async (req, res) => {
+      const readiness =
+        await app.locals.services.healthMonitor
+          .checkReadiness();
 
-      uptimeSeconds: startupTimestamp
-        ? Math.floor(
-            (Date.now() - startupTimestamp) / 1000
-          )
-        : 0,
+      const brokerMode = ['DEMO', 'LIVE'].includes(
+        environment.defaultMode
+      );
 
-      timestamp: new Date().toISOString()
-    });
-  });
+      const executionAvailable =
+        brokerMode &&
+        readiness.ready === true &&
+        isExecutionEnabled(environment.defaultMode);
+
+      res.status(200).json({
+        success: true,
+        status: 'RUNNING',
+        processHealthy: true,
+        mode: environment.defaultMode,
+
+        readiness: readiness.ready
+          ? `${environment.defaultMode}_READY`
+          : `${environment.defaultMode}_NOT_READY`,
+
+        readinessDetails: readiness,
+        executionAvailable,
+
+        uptimeSeconds: startupTimestamp
+          ? Math.floor(
+              (Date.now() - startupTimestamp) / 1000
+            )
+          : 0,
+
+        timestamp: new Date().toISOString(),
+        requestId: req.id
+      });
+    })
+  );
 
   // Authentication routes.
   app.use(`${API_PREFIX}/auth`, authRoutes);
@@ -845,7 +1284,10 @@ export function createApp({ services = activeServices } = {}) {
       }
 
       const data = await req.app.locals.services
-        .botController.stop(reason.trim(), 'dashboard');
+        .botController.stop(
+          reason.trim(),
+          'dashboard'
+        );
 
       return res.status(200).json({
         success: true,
@@ -891,7 +1333,12 @@ async function recordStartup() {
     application: APP_NAME,
     status: 'RUNNING',
     mode: environment.defaultMode,
-    readiness: environment.defaultMode === 'PAPER' ? 'PAPER_MODE_SELECTED' : `${environment.defaultMode}_BLOCKED_CONNECTOR_AND_RISK_CHECKS_PENDING`,
+
+    readiness:
+      environment.defaultMode === 'PAPER'
+        ? 'PAPER_MODE_SELECTED'
+        : `${environment.defaultMode}_NOT_READY_UNTIL_RUNTIME_CHECKS_PASS`,
+
     startedAt,
     environment: environment.nodeEnv,
     host: environment.host,
@@ -992,9 +1439,26 @@ export async function startServer() {
       `[TRADING_BRAIN] Application: ${APP_NAME}`
     );
 
-    console.log(`[TRADING_BRAIN] Mode: ${environment.defaultMode}`);
-    if (environment.defaultMode !== 'PAPER') {
-      console.warn(`[TRADING_BRAIN] ${environment.defaultMode} mode selected — broker execution unavailable until connector, account, risk and safety verification are implemented and pass.`);
+    console.log(
+      `[TRADING_BRAIN] Mode: ${environment.defaultMode}`
+    );
+
+    const startupReadiness =
+      await activeServices.healthMonitor.checkReadiness();
+
+    console.log(
+      `[TRADING_BRAIN] Readiness: ${
+        startupReadiness.ready ? 'READY' : 'NOT_READY'
+      }`
+    );
+
+    if (!startupReadiness.ready) {
+      console.warn(
+        `[TRADING_BRAIN] Execution remains blocked: ${
+          startupReadiness.reasons.join(', ') ||
+          'READINESS_CHECKS_FAILED'
+        }`
+      );
     }
 
     console.log(
@@ -1058,7 +1522,9 @@ export async function startServer() {
  * Gracefully shuts down the HTTP server.
  */
 export async function stopServer(signal = 'MANUAL') {
-  if (shutdownStarted) return;
+  if (shutdownStarted) {
+    return;
+  }
 
   shutdownStarted = true;
 
