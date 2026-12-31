@@ -83,7 +83,7 @@ const SUPPORTED_TIMEFRAMES = Object.freeze([
 ]);
 
 const DEFAULT_SETTINGS = Object.freeze({
-  mode: 'PAPER',
+  mode: environment.defaultMode,
   enabled: false,
   symbols: SUPPORTED_INSTRUMENTS,
   timeframes: SUPPORTED_TIMEFRAMES
@@ -146,7 +146,7 @@ async function readBrainSettings() {
     ...(savedSettings && typeof savedSettings === 'object'
       ? savedSettings
       : {}),
-    mode: 'PAPER',
+    mode: environment.defaultMode,
     enabled:
       savedSettings?.enabled === true &&
       controls?.enabled !== false,
@@ -167,8 +167,11 @@ function initializeHealthMonitor() {
         return true;
       },
 
-      paperMode: async () => {
-        return environment.defaultMode === 'PAPER';
+      configuredMode: async () => ['PAPER', 'DEMO', 'LIVE'].includes(environment.defaultMode),
+      brokerExecution: async () => {
+        // Connector/account verification is implemented in the later connector
+        // and safety batches. Never report DEMO/LIVE as ready before then.
+        return environment.defaultMode === 'PAPER' || false;
       }
     }
   });
@@ -317,11 +320,11 @@ function initializeServices() {
       const connectorStatus = primaryConnector?.status || 'UNKNOWN';
 
       return {
-        mode: 'PAPER',
+        mode: environment.defaultMode,
         status: backendStatus,
         system: {
           status: backendStatus,
-          mode: 'PAPER',
+          mode: environment.defaultMode,
           lastAnalysisAt
         },
         systemStatus: systemStatus || null,
@@ -597,7 +600,7 @@ function initializeServices() {
           DB_PATHS.brainSettings,
           {
             enabled: body.enabled,
-            mode: 'PAPER',
+            mode: environment.defaultMode,
             updatedAt: new Date().toISOString()
           }
         );
@@ -729,7 +732,8 @@ export function createApp({ services = activeServices } = {}) {
       success: true,
       application: APP_NAME,
       service: 'TRADING_BRAIN',
-      mode: 'PAPER',
+      mode: environment.defaultMode,
+      readiness: environment.defaultMode === 'PAPER' ? 'PAPER_MODE_SELECTED' : `${environment.defaultMode}_BLOCKED_CONNECTOR_AND_RISK_CHECKS_PENDING`,
       status: 'RUNNING',
       message: 'TRADING_BRAIN backend is online.',
       requestId: req.id
@@ -741,7 +745,9 @@ export function createApp({ services = activeServices } = {}) {
     res.status(200).json({
       success: true,
       status: 'RUNNING',
-      mode: 'PAPER',
+      mode: environment.defaultMode,
+      readiness: environment.defaultMode === 'PAPER' ? 'PAPER_MODE_SELECTED' : `${environment.defaultMode}_BLOCKED_CONNECTOR_AND_RISK_CHECKS_PENDING`,
+      executionAvailable: false,
 
       uptimeSeconds: startupTimestamp
         ? Math.floor(
@@ -884,7 +890,8 @@ async function recordStartup() {
   await databaseService.set(DB_PATHS.systemStatus, {
     application: APP_NAME,
     status: 'RUNNING',
-    mode: 'PAPER',
+    mode: environment.defaultMode,
+    readiness: environment.defaultMode === 'PAPER' ? 'PAPER_MODE_SELECTED' : `${environment.defaultMode}_BLOCKED_CONNECTOR_AND_RISK_CHECKS_PENDING`,
     startedAt,
     environment: environment.nodeEnv,
     host: environment.host,
@@ -911,12 +918,6 @@ export async function startServer() {
   console.log(
     `[TRADING_BRAIN] Mode: ${environment.defaultMode}`
   );
-
-  if (environment.defaultMode !== 'PAPER') {
-    throw new Error(
-      'Startup rejected: TRADING_BRAIN must run in PAPER mode.'
-    );
-  }
 
   try {
     // Step 1: Firebase.
@@ -991,7 +992,10 @@ export async function startServer() {
       `[TRADING_BRAIN] Application: ${APP_NAME}`
     );
 
-    console.log('[TRADING_BRAIN] Mode: PAPER');
+    console.log(`[TRADING_BRAIN] Mode: ${environment.defaultMode}`);
+    if (environment.defaultMode !== 'PAPER') {
+      console.warn(`[TRADING_BRAIN] ${environment.defaultMode} mode selected — broker execution unavailable until connector, account, risk and safety verification are implemented and pass.`);
+    }
 
     console.log(
       `[TRADING_BRAIN] Host: ${environment.host}`
@@ -1081,7 +1085,7 @@ export async function stopServer(signal = 'MANUAL') {
     await databaseService.set(DB_PATHS.systemStatus, {
       application: APP_NAME,
       status: 'STOPPED',
-      mode: 'PAPER',
+      mode: environment.defaultMode,
       stoppedAt: new Date().toISOString(),
       signal
     });
