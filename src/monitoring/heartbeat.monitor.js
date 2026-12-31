@@ -1,21 +1,7 @@
-// ===============================================
-// File: src/monitoring/heartbeat.monitor.js
-// Purpose: Detect stale or missing connector heartbeat records using an explicit freshness limit.
-// ===============================================
-
-
+// Detects missing/stale connector heartbeats and optional account/market timestamps.
 export class HeartbeatMonitor {
-  constructor({ connectorRepository, maxAgeMs } = {}) {
-    if (!connectorRepository || typeof connectorRepository.getConnector !== 'function') throw new TypeError('connectorRepository.getConnector is required.');
-    if (!Number.isFinite(maxAgeMs) || maxAgeMs <= 0) throw new Error('A positive maxAgeMs must be explicitly configured.');
-    this.repository = connectorRepository; this.maxAgeMs = maxAgeMs;
-  }
-  async inspect(connectorId, now = Date.now()) {
-    const connector = await this.repository.getConnector(connectorId);
-    const timestamp = Date.parse(connector?.lastHeartbeatAt || '');
-    const ageMs = Number.isFinite(timestamp) ? Math.max(0, now - timestamp) : null;
-    const online = ageMs !== null && ageMs <= this.maxAgeMs;
-    return { connectorId, state: !connector ? 'UNKNOWN' : online ? 'ONLINE' : 'STALE', online, ageMs, lastHeartbeatAt: connector?.lastHeartbeatAt || null, checkedAt: new Date(now).toISOString() };
-  }
+ constructor({connectorRepository,maxAgeMs,accountMaxAgeMs=maxAgeMs,marketMaxAgeMs=maxAgeMs,clock=()=>Date.now()}={}){if(!connectorRepository||typeof connectorRepository.getConnector!=='function')throw new TypeError('connectorRepository.getConnector is required.');if(!Number.isFinite(maxAgeMs)||maxAgeMs<=0)throw new Error('A positive maxAgeMs must be explicitly configured.');for(const [k,v] of Object.entries({accountMaxAgeMs,marketMaxAgeMs}))if(!Number.isFinite(v)||v<=0)throw new Error(`${k} must be positive.`);this.repository=connectorRepository;this.maxAgeMs=maxAgeMs;this.accountMaxAgeMs=accountMaxAgeMs;this.marketMaxAgeMs=marketMaxAgeMs;this.clock=clock;}
+ inspectTimestamp(value,maxAgeMs,now){const parsed=Date.parse(value||'');const ageMs=Number.isFinite(parsed)?Math.max(0,now-parsed):null;return {fresh:ageMs!==null&&ageMs<=maxAgeMs,ageMs};}
+ async inspect(connectorId,now=this.clock()){const c=await this.repository.getConnector(connectorId);const heartbeat=this.inspectTimestamp(c?.lastHeartbeatAt,this.maxAgeMs,now);const account=this.inspectTimestamp(c?.lastAccountSnapshotAt,this.accountMaxAgeMs,now);const market=this.inspectTimestamp(c?.lastMarketDataAt,this.marketMaxAgeMs,now);const reasons=[];if(!c)reasons.push('CONNECTOR_UNKNOWN');if(!heartbeat.fresh)reasons.push(heartbeat.ageMs===null?'HEARTBEAT_MISSING':'HEARTBEAT_STALE');if(c?.lastAccountSnapshotAt&&!account.fresh)reasons.push('ACCOUNT_SNAPSHOT_STALE');if(c?.lastMarketDataAt&&!market.fresh)reasons.push('MARKET_DATA_STALE');return {connectorId,state:!c?'UNKNOWN':reasons.length?'STALE':'ONLINE',online:Boolean(c&&heartbeat.fresh),ready:Boolean(c&&heartbeat.fresh&&(!c.lastAccountSnapshotAt||account.fresh)&&(!c.lastMarketDataAt||market.fresh)),reasons,heartbeatAgeMs:heartbeat.ageMs,accountAgeMs:account.ageMs,marketAgeMs:market.ageMs,lastHeartbeatAt:c?.lastHeartbeatAt||null,checkedAt:new Date(now).toISOString()};}
 }
 export default HeartbeatMonitor;

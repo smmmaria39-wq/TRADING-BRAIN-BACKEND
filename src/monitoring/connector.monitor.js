@@ -1,16 +1,6 @@
-// ===============================================
-// File: src/monitoring/connector.monitor.js
-// Purpose: Track connector identity, version and lifecycle without requesting trading actions.
-// ===============================================
-
-
+// Reports registered connector state and verifies account binding without executing commands.
 export class ConnectorMonitor {
-  constructor({ connectorRepository } = {}) { if (!connectorRepository) throw new TypeError('connectorRepository is required.'); this.repository = connectorRepository; }
-  async getState(connectorId) {
-    const item = await this.repository.getConnector(connectorId);
-    if (!item) return { connectorId, state: 'UNKNOWN', registered: false };
-    const state = item.disabled === true ? 'DISABLED' : item.lastHeartbeatAt ? 'REGISTERED' : 'AWAITING_HEARTBEAT';
-    return { connectorId, state, registered: true, version: item.version || null, terminalStatus: item.terminalStatus || null, registeredAt: item.registeredAt || null, lastHeartbeatAt: item.lastHeartbeatAt || null };
-  }
+ constructor({connectorRepository,expectedMode=null,maxAgeMs=null,clock=()=>Date.now()}={}){if(!connectorRepository)throw new TypeError('connectorRepository is required.');if(maxAgeMs!==null&&(!Number.isFinite(maxAgeMs)||maxAgeMs<=0))throw new Error('maxAgeMs must be positive.');this.repository=connectorRepository;this.expectedMode=expectedMode?String(expectedMode).toUpperCase():null;this.maxAgeMs=maxAgeMs;this.clock=clock;}
+ async getState(connectorId,{expectedAccountId,mode=this.expectedMode}={}){const item=await this.repository.getConnector(connectorId);if(!item)return {connectorId,state:'UNKNOWN',registered:false,ready:false,reasons:['CONNECTOR_NOT_REGISTERED']};const t=Date.parse(item.lastHeartbeatAt||''),ageMs=Number.isFinite(t)?Math.max(0,this.clock()-t):null;const binding=item.accountBinding||null;const reasons=[];if(item.disabled===true)reasons.push('CONNECTOR_DISABLED');if(!Number.isFinite(t))reasons.push('HEARTBEAT_MISSING');else if(this.maxAgeMs!==null&&ageMs>this.maxAgeMs)reasons.push('HEARTBEAT_STALE');if(mode&&binding?.mode!==String(mode).toUpperCase())reasons.push('MODE_BINDING_MISMATCH');if(expectedAccountId&&String(binding?.accountId)!==String(expectedAccountId))reasons.push('ACCOUNT_BINDING_MISMATCH');const ready=reasons.length===0&&Boolean(binding);return {connectorId,state:item.disabled?'DISABLED':ready?'READY':Number.isFinite(t)?'NOT_READY':'AWAITING_HEARTBEAT',registered:true,ready,reasons,version:item.version||null,terminalStatus:item.terminalStatus||null,accountBinding:binding,ageMs,lastHeartbeatAt:item.lastHeartbeatAt||null};}
 }
 export default ConnectorMonitor;
