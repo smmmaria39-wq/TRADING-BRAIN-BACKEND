@@ -3,16 +3,13 @@
 // Purpose: Tracks runtime state and last processed candle
 // ===============================================
 
-const VALID_STATES = [
- 'STOPPED',
- 'RUNNING',
- 'PAUSED',
- 'DEGRADED'
-];
+const VALID_STATES = ['STOPPED', 'STARTING', 'RUNNING', 'PAUSED', 'DEGRADED', 'BLOCKED'];
 
 export class BrainState {
  constructor() {
   this.status = 'STOPPED';
+  this.mode = null;
+  this.readiness = { ready: false, reason: 'NOT_STARTED' };
   this.enabled = false;
   this.paused = false;
   
@@ -28,6 +25,19 @@ export class BrainState {
   this.analysisCycleCount = 0;
  }
  
+ setMode(mode) {
+  const normalized = String(mode || '').trim().toUpperCase();
+  if (!['PAPER', 'DEMO', 'LIVE'].includes(normalized)) throw new Error(`Invalid brain mode: ${mode}`);
+  this.mode = normalized;
+  return this.getSnapshot();
+ }
+
+ setReadiness(readiness = {}) {
+  this.readiness = { ready: readiness.ready === true, reason: readiness.reason || null, checkedAt: new Date().toISOString() };
+  if (!this.readiness.ready && this.status === 'RUNNING') this.status = 'BLOCKED';
+  return this.getSnapshot();
+ }
+
  setStatus(status) {
   if (!VALID_STATES.includes(status)) {
    throw new Error(`Invalid brain status: ${status}`);
@@ -72,6 +82,8 @@ export class BrainState {
   this.paused = false;
   this.pauseReason = reason;
   this.status = 'STOPPED';
+  this.mode = null;
+  this.readiness = { ready: false, reason: 'NOT_STARTED' };
   
   return this.getSnapshot();
  }
@@ -147,6 +159,8 @@ export class BrainState {
  getSnapshot() {
   return {
    status: this.status,
+   mode: this.mode,
+   readiness: this.readiness,
    enabled: this.enabled,
    paused: this.paused,
    pauseReason: this.pauseReason,

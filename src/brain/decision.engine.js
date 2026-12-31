@@ -3,9 +3,10 @@
 // Purpose: Produce only evidence-complete, threshold-checked proposals.
 // ===============================================
 import { randomUUID } from 'node:crypto';
+import { environment } from '../config/environment.js';
 
 export class DecisionEngine {
-  constructor({confidenceEngine,decisionConfig={}}={}) { if(!confidenceEngine)throw new Error('Confidence engine is required.');this.confidenceEngine=confidenceEngine;this.config=decisionConfig; }
+  constructor({confidenceEngine,decisionConfig={},mode=environment.defaultMode}={}) { if(!confidenceEngine)throw new Error('Confidence engine is required.');this.confidenceEngine=confidenceEngine;this.config=decisionConfig;this.mode=String(mode).trim().toUpperCase();if(!['PAPER','DEMO','LIVE'].includes(this.mode))throw new Error('DecisionEngine mode must be PAPER, DEMO or LIVE.'); }
   generate(input={}) {
     const {symbol,timeframe,candleId,strategyResults=[]}=input;
     if(!symbol||!['M5','M15'].includes(timeframe)||!candleId||!Array.isArray(strategyResults))throw new Error('Valid symbol, M5/M15 timeframe, candle ID and strategy results are required.');
@@ -25,8 +26,8 @@ export class DecisionEngine {
     if(!plans.length)return this.noCandidate({symbol,timeframe,candleId,createdAt,reason:'TRADE_PLAN_NOT_PRODUCED',strategyResults,confidence});
     const tradePlan=plans[0];
     if(!['entryPrice','stopLoss','takeProfit'].every(k=>Number.isFinite(Number(tradePlan[k]))))return this.noCandidate({symbol,timeframe,candleId,createdAt,reason:'TRADE_PLAN_INCOMPLETE',strategyResults,confidence});
-    return {decisionId:randomUUID(),symbol,timeframe,candleId,direction:directions[0],status:'PENDING_CONFIRMATION',outcome:'CANDIDATE_PROPOSAL',confidence,tradePlan,strategyEvidence:directional,rejectionReasons:[],createdAt,configVersion:this.config.configVersion||'1.0'};
+    return {decisionId:randomUUID(),symbol,timeframe,candleId,mode:this.mode,executionMode:this.mode,direction:directions[0],status:'PENDING_CONFIRMATION',outcome:'CANDIDATE_PROPOSAL',confidence,tradePlan,strategyEvidence:directional,rejectionReasons:[],createdAt,configVersion:this.config.configVersion||'1.0'};
   }
-  noCandidate({symbol,timeframe,candleId,createdAt,reason,details=null,strategyResults=[],confidence=null}) { return {decisionId:randomUUID(),symbol,timeframe,candleId,direction:'NONE',status:'NO_CANDIDATE',outcome:'ANALYSIS_ONLY',confidence,strategyEvidence:strategyResults,rejectionReasons:[reason],rejectionDetails:details,createdAt,configVersion:this.config.configVersion||'1.0'}; }
+  noCandidate({symbol,timeframe,candleId,createdAt,reason,details=null,strategyResults=[],confidence=null}) { return {decisionId:randomUUID(),symbol,timeframe,candleId,mode:this.mode,executionMode:this.mode,direction:'NONE',status:'NO_CANDIDATE',outcome:'ANALYSIS_ONLY',confidence,strategyEvidence:strategyResults,rejectionReasons:[reason],rejectionDetails:details,createdAt,configVersion:this.config.configVersion||'1.0'}; }
 }
 export default DecisionEngine;

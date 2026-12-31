@@ -18,7 +18,7 @@ export class BrainController {
    
    return res.status(200).json({
     success: true,
-    message: 'TRADING-BRAIN started successfully.',
+    message: 'TRADING-BRAIN started successfully in the configured runtime mode.',
     data: result
    });
   } catch (error) {
@@ -64,7 +64,7 @@ export class BrainController {
    
    return res.status(200).json({
     success: true,
-    message: 'TRADING-BRAIN resumed successfully.',
+    message: 'TRADING-BRAIN resumed successfully in the configured runtime mode.',
     data: result
    });
   } catch (error) {
