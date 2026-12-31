@@ -4,14 +4,76 @@
  *
  * Purpose:
  * - Report application readiness.
- * - Fail closed when required readiness checks fail.
+ * - Fail closed when required readiness checks fail or are missing.
  * - Keep process health separate from broker execution readiness.
+ * - Require connector, account, risk, emergency-stop, and execution
+ *   permission checks for DEMO and LIVE modes.
  * - Persist readiness status when persistence is enabled.
+ *
+ * Important:
+ * - Readiness does not itself authorize a trade.
+ * - Broker execution must independently enforce permissions and risk controls.
+ * - PAPER mode never reports broker execution as available.
  */
 
 import { databaseService } from '../database/database.service.js';
 import { DB_PATHS } from '../database/database.schema.js';
 import { environment } from '../config/environment.js';
+
+const VALID_MODES = new Set(['PAPER', 'DEMO', 'LIVE']);
+
+const BASE_REQUIRED_CHECKS = Object.freeze([
+  'firebase',
+  'configuredMode'
+]);
+
+const BROKER_REQUIRED_CHECKS = Object.freeze([
+  'connector',
+  'account',
+  'risk',
+  'emergencyStop',
+  'executionPermission'
+]);
+
+function normalizeMode(mode) {
+  const normalized = String(mode || 'PAPER').toUpperCase();
+
+  if (!VALID_MODES.has(normalized)) {
+    throw new Error(`Unsupported health-monitor mode: ${normalized}`);
+  }
+
+  return normalized;
+}
+
+function normalizeCheckResult(value) {
+  if (value === true) {
+    return {
+      ok: true,
+      details: null
+    };
+  }
+
+  if (value === false || value == null) {
+    return {
+      ok: false,
+      details: null
+    };
+  }
+
+  if (typeof value === 'object' && !Array.isArray(value)) {
+    return {
+      ok: value.ok === true,
+      details: value.details ?? null,
+      ...(value.error ? { error: String(value.error) } : {})
+    };
+  }
+
+  return {
+    ok: false,
+    details: null,
+    error: 'Check returned an invalid result.'
+  };
+}
 
 export class HealthMonitor {
   constructor({
@@ -21,11 +83,13 @@ export class HealthMonitor {
     clock = () => Date.now(),
     persist = true
   } = {}) {
-    this.checks = checks;
-    this.maxActivityAgeMs = maxActivityAgeMs;
-    this.mode = String(mode).toUpperCase();
-    this.clock = clock;
-    this.persist = persist;
+    if (!checks || typeof checks !== 'object' || Array.isArray(checks)) {
+      throw new TypeError('checks must be an object of check functions.');
+    }
+
+    if (typeof clock !== 'function') {
+      throw new TypeError('clock must be a function.');
+    }
 
     if (
       maxActivityAgeMs !== undefined &&
@@ -33,12 +97,27 @@ export class HealthMonitor {
     ) {
       throw new Error('maxActivityAgeMs must be positive.');
     }
+
+    if (typeof persist !== 'boolean') {
+      throw new TypeError('persist must be a boolean.');
+    }
+
+    this.checks = checks;
+    this.maxActivityAgeMs = maxActivityAgeMs;
+    this.mode = normalizeMode(mode);
+    this.clock = clock;
+    this.persist = persist;
   }
 
+  /**
+   * Run all configured checks independently.
+   *
+   * A failed check is recorded without preventing other checks from running.
+   * Exceptions are treated as failed checks.
+   */
   async checkReadiness(context = {}) {
     const results = {};
 
-    // Execute each configured readiness check independently.
     for (const [name, check] of Object.entries(this.checks)) {
       try {
         if (typeof check !== 'function') {
@@ -46,78 +125,97 @@ export class HealthMonitor {
         }
 
         const value = await check(context);
-
-        results[name] = {
-          ok: value === true || value?.ok === true,
-          details:
-            value && typeof value === 'object'
-              ? value.details ?? null
-              : null
-        };
+        results[name] = normalizeCheckResult(value);
       } catch (error) {
         results[name] = {
           ok: false,
+          details: null,
           error: error?.message || 'Check failed.'
         };
       }
     }
 
     const configured = Object.keys(this.checks).length > 0;
-    const allChecksPassed = Object.values(results).every(
-      (result) => result.ok
-    );
-
     const brokerMode = ['DEMO', 'LIVE'].includes(this.mode);
 
-    // DEMO and LIVE require all critical broker-readiness checks.
-    const brokerChecksPassed =
-      results.connector?.ok === true &&
-      results.account?.ok === true &&
-      results.risk?.ok === true &&
-      results.emergencyStop?.ok === true;
+    const requiredChecks = brokerMode
+      ? [...BASE_REQUIRED_CHECKS, ...BROKER_REQUIRED_CHECKS]
+      : [...BASE_REQUIRED_CHECKS];
+
+    const missingChecks = requiredChecks.filter(
+      name => !Object.hasOwn(results, name)
+    );
+
+    const failedChecks = Object.entries(results)
+      .filter(([, result]) => result.ok !== true)
+      .map(([name]) => name);
+
+    const allChecksPassed =
+      configured &&
+      missingChecks.length === 0 &&
+      failedChecks.length === 0;
+
+    const brokerChecksPassed = brokerMode
+      ? BROKER_REQUIRED_CHECKS.every(
+          name => results[name]?.ok === true
+        )
+      : false;
 
     const ready =
-      configured &&
       allChecksPassed &&
       (!brokerMode || brokerChecksPassed);
 
-    const reasons = Object.entries(results)
-      .filter(([, result]) => !result.ok)
-      .map(([name]) => `${name.toUpperCase()}_NOT_READY`);
+    const reasons = [];
 
     if (!configured) {
       reasons.push('NO_READINESS_CHECKS_CONFIGURED');
     }
 
-    if (brokerMode) {
-      for (const requiredCheck of [
-        'connector',
-        'account',
-        'risk',
-        'emergencyStop'
-      ]) {
-        if (!results[requiredCheck]) {
-          reasons.push(
-            `${requiredCheck.toUpperCase()}_CHECK_NOT_CONFIGURED`
-          );
-        }
-      }
+    for (const name of missingChecks) {
+      reasons.push(`${name.toUpperCase()}_CHECK_NOT_CONFIGURED`);
+    }
+
+    for (const name of failedChecks) {
+      reasons.push(`${name.toUpperCase()}_NOT_READY`);
+    }
+
+    const checkedAtMs = this.clock();
+    const checkedAt = new Date(checkedAtMs);
+
+    if (!Number.isFinite(checkedAtMs) || Number.isNaN(checkedAt.getTime())) {
+      throw new Error('HealthMonitor clock returned an invalid timestamp.');
     }
 
     const status = {
-      schemaVersion: 2,
+      schemaVersion: 3,
       status: ready ? 'READY' : 'NOT_READY',
       ready,
       mode: this.mode,
+
+      // This describes the running process, not broker readiness.
       processHealthy: true,
+
+      // PAPER mode deliberately does not advertise broker execution.
+      brokerExecutionReady:
+        brokerMode && ready && brokerChecksPassed,
+
       connectorReady: results.connector?.ok === true,
       accountReady: results.account?.ok === true,
-      checkedAt: new Date(this.clock()).toISOString(),
+      riskReady: results.risk?.ok === true,
+
+      emergencyStopClear:
+        results.emergencyStop?.ok === true,
+
+      executionPermissionGranted:
+        results.executionPermission?.ok === true,
+
+      checkedAt: checkedAt.toISOString(),
       checks: results,
-      reasons
+      reasons: [...new Set(reasons)]
     };
 
     if (this.persist) {
+      // Do not silently claim persistence succeeded if the database write fails.
       await databaseService.set(DB_PATHS.systemStatus, status);
     }
 
