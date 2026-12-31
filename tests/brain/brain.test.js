@@ -92,3 +92,10 @@ test('historical replay rejects malformed OHLC geometry', async () => {
   const engine=Object.create(PaperTradingEngine.prototype);engine.positions={list:async()=>[]};engine.account={snapshot:()=>({equity:100})};
   await assert.rejects(engine.runHistoricalBacktest({candles:[{timestamp:1,open:1,high:0.9,low:0.8,close:0.85}],initialEquity:100,evaluate:async()=>null}),/Invalid historical candle/);
 });
+
+test('schema mapping preserves canonical PAPER roots and declares broker-scoped paths', () => {
+  assert.equal(DB_PATHS.virtualAccount, 'account/virtual');
+  assert.equal(DB_PATHS.virtualPositions, 'positions/virtual');
+  assert.equal(paths.connectorAccount('DEMO', 'acct-1'), 'account/broker/DEMO/acct-1');
+  assert.equal(paths.brokerPositions('LIVE', 'acct-2'), 'positions/broker/LIVE/acct-2');
+});

@@ -68,3 +68,10 @@ test('market analysis waits safely when either timeframe has insufficient histor
   const result = await service.processSymbol('GBPUSD');
   assert.equal(result.status, 'INSUFFICIENT_HISTORY');
 });
+
+test('market analysis test contract keeps PAPER virtual records isolated from broker paths', async () => {
+  const { DB_PATHS, paths } = await import('../../src/database/database.schema.js');
+  assert.equal(DB_PATHS.virtualAccount, 'account/virtual');
+  assert.notEqual(DB_PATHS.virtualAccount, paths.connectorAccount('DEMO', 'account-7'));
+  assert.match(paths.brokerOrders('DEMO', 'account-7'), /^orders\/broker\/DEMO\/account-7$/);
+});
