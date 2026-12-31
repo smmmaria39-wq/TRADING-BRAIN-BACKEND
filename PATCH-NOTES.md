@@ -1,98 +1,56 @@
-# TRADING_BRAIN — Consolidated update notes
+# Patch notes — final backend batch (E–H)
 
-This document records the scope of the first two implementation batches and the documentation update. It distinguishes code changes from capabilities that still require end-to-end verification.
+## Scope
 
-## Batch 1 — Brain integration (25 files)
+Updated the 25 requested paths covering account state, database/persistence, API controllers, monitoring/reconciliation, tests and documentation. Original project layout and the existing PAPER canonical paths were retained. No deployment or environment-variable changes were made.
 
-Updated only the 25 requested files:
+## Account state
 
-- `server.js`
-- `src/services/market-analysis.service.js`
-- `src/services/connector.service.js`
-- `src/brain/brain.engine.js`
-- `src/brain/brain.state.js`
-- `src/brain/decision.engine.js`
-- `src/brain/decision.coordinator.js`
-- `src/brain/strategy.manager.js`
-- `src/brain/confidence.engine.js`
-- `src/risk/risk.engine.js`
-- `src/risk/lot-size.manager.js`
-- `src/risk/exposure.manager.js`
-- `src/risk/drawdown.manager.js`
-- `src/risk/position.limits.js`
-- `src/risk/safety.guard.js`
-- `src/account/account.manager.js`
-- `src/account/account.validator.js`
-- `src/account/balance.monitor.js`
-- `src/account/equity.monitor.js`
-- `src/simulation/paper-trading.engine.js`
-- `src/simulation/position.manager.js`
-- `src/simulation/profit.monitor.js`
-- `src/simulation/exit.engine.js`
-- `src/simulation/simulated-execution.js`
-- `src/simulation/simulation.results.js`
+- Account validation now distinguishes PAPER virtual accounts from DEMO/LIVE broker snapshots.
+- Broker snapshots require mode and account identity consistency, registered connector identity, and an expected account binding.
+- Balance/equity monitors expose separate broker-snapshot acceptance methods; these do not write broker values into the virtual ledger.
+- Instrument metadata validation accepts only supplied values and flags invalid/incomplete paired tick economics.
 
-The batch was intended to align the Brain, decision, risk, account and PAPER simulation interfaces, preserve existing paths and public identifiers, and make missing or invalid configuration fail safely rather than inventing trade parameters.
+## Database and persistence
 
-**Important limitation:** This batch does not by itself prove the live server is fully wired from connector input through strategy evaluation, risk approval, virtual execution, position marking and exit handling. Strategy scoring weights, confidence thresholds, entry/stop/target rules and instrument economics must be explicitly configured and tested; they must not be inferred or fabricated.
+- Documented schema version 2 and a path mapping while retaining `account/virtual`, `positions/virtual`, `trades/virtual`, connector, market-data, analysis, decision and command roots.
+- Added mode/account-scoped broker account, position, order, deal and reconciliation path builders.
+- Added safe idempotency-claim helper and preserved transaction support in the database wrapper.
+- Connector repository now preserves existing records, supports explicit account binding, and rejects silent binding changes.
+- Decision records carry schema/mode metadata, validate candidate parameters, and reserve candidates atomically by symbol/mode.
+- Trade repository retains PAPER APIs and adds distinct broker lifecycle storage/listing methods.
 
-## Batch 2 — Historical replay and Firebase safeguards (14 unique files)
+## API, monitoring and jobs
 
-The requested list contained repeated paths across the historical-backtesting and Firebase-integration sections. Each unique file was included once:
+- Account and trade controllers distinguish virtual PAPER data from broker-mode data.
+- Decision APIs validate mode and retain connector identity checks for connector-only actions.
+- Dashboard output labels effective mode/readiness without implying readiness.
+- Health response separates process, trading and connector readiness.
+- Connector and heartbeat monitors expose registration, binding, heartbeat freshness and account/market freshness signals.
+- Reconciliation scheduling uses an in-process overlap guard and supports broker reconciliation when that service is provided; otherwise it retains PAPER ledger reconciliation.
 
-- `src/database/market-data.repository.js`
-- `src/database/trades.repository.js`
-- `src/database/analytics.repository.js`
-- `src/simulation/paper-trading.engine.js`
-- `src/simulation/simulation.results.js`
-- `tests/brain/brain.test.js`
-- `tests/brain/market-analysis.service.test.js`
-- `tests/simulation/simulation.test.js`
-- `tests/risk/risk.test.js`
-- `src/database/database.schema.js`
-- `src/database/database.service.js`
-- `src/database/decisions.repository.js`
-- `src/account/account.manager.js`
-- `tests/account/account.test.js`
+## Tests and documentation
 
-The batch scope covered:
+- Added broker-account validation/binding tests and regression assertions for canonical PAPER path isolation, mode validation and instrument metadata.
+- Updated README to document operating modes, path mapping, readiness limitations, and local test commands.
 
-- Historical candle validation and chronological retrieval.
-- Duplicate and malformed candle protection.
-- PAPER replay support with chronological processing and protection against future-candle leakage.
-- Backtest result and equity/drawdown reporting support.
-- Virtual position persistence, decision association and reconciliation safeguards.
-- Firebase database helper and repository safeguards, while retaining existing canonical database roots.
-- Virtual account recovery restrictions to PAPER-mode state.
-- Tests for selected replay, risk, simulation and account-recovery behaviours.
+## Compatibility and migration
 
-**Important limitation:** A replay facility is not a completed or validated strategy backtest unless it is connected to the actual configured strategy evaluator, entry/exit rules, virtual account updates and realistic execution costs. No profitability conclusion should be drawn from unit tests or framework-level replay checks.
+- No database migration was run. Existing PAPER records are not rewritten.
+- New broker records are stored under mode/account-scoped paths to avoid mixing DEMO/LIVE broker truth with PAPER virtual data.
+- New optional methods do not establish that the route/service container wires them into production. Existing injected services must implement operations before those endpoints can provide broker data.
 
-## Documentation batch — 2 files
+## Verification evidence
 
-- `README.md`: documents installation, environment, startup, API route groups, PAPER boundaries, intended Brain/simulation flow, historical replay, Firebase paths, testing and operational safety.
-- `PATCH-NOTES.md`: records the two implementation batches, unique file list, scope and remaining verification requirements.
+- JavaScript syntax checks were run against every changed `.js` file.
+- The five requested test files were run with Node's test runner where possible.
+- Full suite results and any failures are reported with the delivered archive; dependencies or Firebase credentials unavailable in the execution environment prevent claiming live integration success.
+- No deployment was performed; environment values were left unchanged.
 
-## Validation status and what it means
+## Unresolved gates (not guessed)
 
-Only report test counts and syntax-check results from a fresh run on the exact combined project archive. Results from an earlier archive or an isolated test fixture must not be presented as proof of the combined project.
-
-A complete verification should include:
-
-1. `npm test` on the combined project.
-2. Syntax checks for all changed JavaScript modules.
-3. Tests that exercise the complete market-data → Brain → decision → risk → PAPER simulation path.
-4. Historical replay using a known dataset with documented costs and strategy configuration.
-5. Firebase integration tests for persistence, duplicate handling, restart recovery and reconciliation against a non-production database.
-
-Railway startup and a successful Firebase connectivity check prove service initialization and database reachability only. They do not prove complete decision processing, historical performance or successful recovery of every virtual position.
-
-## Remaining work
-
-- Verify the complete Brain lifecycle in the running server.
-- Configure and test strategy evidence scoring and decision thresholds from explicit project requirements.
-- Configure and test entry, stop, target and exit behaviour without inventing values.
-- Connect incoming market updates to virtual position marking, exits, balance/equity updates and analytics.
-- Complete a deterministic historical backtest with documented data quality and transaction-cost assumptions.
-- Exercise Firebase persistence/recovery/reconciliation against a test database.
-- Keep all execution PAPER-only; no live broker order placement is included.
+- Connector-side command claim, MT5 order placement and broker event reporting require the separate connector implementation.
+- Broker account registration/binding must be configured and authenticated in the actual runtime.
+- Instrument tick value, contract size, volume step/min/max, commission, spread, slippage, swap and currency conversion remain broker-provided inputs; absent required inputs must block affected sizing/execution.
+- LIVE remains uncertified until the approved demo acceptance criteria, explicit live approval, readiness gates, reconciliation/restart handling and emergency-stop policy are evidenced.
+- This patch does not define whether emergency stop should close existing positions; that policy remains unresolved pending explicit approval.
