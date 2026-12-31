@@ -1,15 +1,4 @@
-// ===============================================
-// File: src/api/controllers/health.controller.js
-// Purpose: Handle health API requests and delegate business logic to backend services.
-// ===============================================
-import { getServices } from '../middleware/authentication.js';
-import { randomUUID } from 'node:crypto';
-
-export async function getHealth(req,res) {
-  const service=getServices(req).health;
-  if(!service?.getHealth) throw Object.assign(new Error('health.getHealth service operation is not configured.'),{status:503,code:'SERVICE_OPERATION_UNAVAILABLE'});
-  const data=await service.getHealth({params:req.params,query:req.query,body:req.body,identity:req.auth??null,requestId:req.id??req.headers['x-request-id']??randomUUID()});
-  return res.status(200).json({success:true,data});
-}
-
+// Process liveness is separate from trading and connector readiness.
+import {getServices} from '../middleware/authentication.js';import {randomUUID} from 'node:crypto';import {environment} from '../../config/environment.js';
+export async function getHealth(req,res){const s=getServices(req).health;if(!s?.getHealth)throw Object.assign(new Error('health.getHealth is not configured.'),{status:503,code:'SERVICE_OPERATION_UNAVAILABLE'});const data=await s.getHealth({params:req.params,query:req.query,body:req.body,identity:req.auth??null,requestId:req.id??req.headers['x-request-id']??randomUUID()});const result={process:{status:'OK',checkedAt:new Date().toISOString()},trading:{ready:false,reason:'READINESS_NOT_CONFIRMED'},connector:{ready:false,reason:'CONNECTOR_READINESS_NOT_CONFIRMED'},mode:environment?.defaultMode||'PAPER',...(data&&typeof data==='object'?data:{})};const ready=result.trading?.ready===true&&result.connector?.ready===true;return res.status(200).json({success:true,schemaVersion:2,data:{...result,overallStatus:ready?'READY':'NOT_READY'}});}
 export default {getHealth};
