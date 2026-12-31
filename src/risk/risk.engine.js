@@ -1,7 +1,7 @@
 
 // ===============================================
 // File: src/risk/risk.engine.js
-// Purpose: Apply approved PAPER risk limits.
+// Purpose: Central mode-aware risk approval gate; non-PAPER requires verified broker state.
 // ===============================================
 
 export class RiskEngine {
@@ -12,16 +12,17 @@ export class RiskEngine {
     drawdownManager,
     positionLimits,
     stopLossManager,
-    maxAggregateRisk = 0.015,
-    maxInstrumentRisk = 0.005,
-    maxTotalMargin = 0.20,
-    maxInstrumentMargin = 0.10
+    exposureManager,
+    maxAggregateRisk,
+    maxInstrumentRisk,
+    maxTotalMargin,
+    maxInstrumentMargin
   } = {}) {
-    if (mode !== 'PAPER') {
-      throw new Error(
-        'RiskEngine supports PAPER mode only.'
-      );
-    }
+    if (!['PAPER', 'DEMO', 'LIVE'].includes(mode)) throw new Error('Unsupported RiskEngine mode.');
+    if (mode === 'PAPER') { maxAggregateRisk ??= 0.015; maxInstrumentRisk ??= 0.005; maxTotalMargin ??= 0.20; maxInstrumentMargin ??= 0.10; }
+    if (![maxAggregateRisk, maxInstrumentRisk, maxTotalMargin, maxInstrumentMargin].every(value => Number.isFinite(value) && value > 0 && value < 1)) throw new Error(`${mode} risk and margin caps must be explicitly configured as positive fractions below 1; PAPER caps are not inherited.`);
+    this.mode = mode;
+    if (mode !== 'PAPER' && !exposureManager) throw new TypeError(`${mode} requires an explicitly configured ExposureManager.`);
 
     for (const [name, value] of Object.entries({
       safetyGuard,
@@ -57,6 +58,7 @@ export class RiskEngine {
     this.drawdown = drawdownManager;
     this.limits = positionLimits;
     this.stops = stopLossManager;
+    this.exposure = exposureManager || null;
 
     this.caps = {
       maxAggregateRisk,
@@ -77,11 +79,15 @@ export class RiskEngine {
   } = {}) {
     const reasons = [];
 
+    if (account && this.mode !== 'PAPER' && (account.verified !== true || !account.accountId || !account.connectorId || account.mode !== this.mode || account.accountType !== (this.mode === 'LIVE' ? 'REAL' : 'DEMO'))) {
+      return { allowed: false, status: 'NO_TRADE', mode: this.mode, size: 0, reasons: ['BROKER_ACCOUNT_BINDING_OR_TYPE_UNVERIFIED'] };
+    }
+
     if (!candidate || !account) {
       return {
         allowed: false,
         status: 'NO_TRADE',
-        mode: 'PAPER',
+        mode: this.mode,
         size: 0,
         reasons: [
           'CANDIDATE_OR_ACCOUNT_MISSING'
@@ -95,7 +101,7 @@ export class RiskEngine {
         marketData,
         controls,
         account,
-        mode: 'PAPER'
+        mode: this.mode
       });
     } catch (error) {
       reasons.push(
@@ -132,7 +138,10 @@ export class RiskEngine {
         symbol: candidate.symbol,
         direction: side,
         entryPrice: entry,
-        stopLoss: stop
+        stopLoss: stop,
+        takeProfit: target,
+        instrument: instrument || marketData?.instrument || {},
+        orderType: plan.orderType
       });
 
       if (!stopCheck.valid) {
@@ -168,7 +177,7 @@ export class RiskEngine {
 
     try {
       dd = this.drawdown.evaluate({
-        peakEquity: Number(account.peakEquity),
+        peakEquity: Number(account.highWaterMarkEquity ?? account.peakEquity),
         currentEquity: Number(account.equity),
         dailyStartingEquity: Number(
           account.dailyStartingEquity
@@ -178,7 +187,8 @@ export class RiskEngine {
         ),
         dailyUnrealizedPnl: Number(
           account.dailyUnrealizedPnl
-        )
+        ),
+        mode: this.mode
       });
 
       if (dd.breached || dd.dailyLossBreached) {
@@ -194,7 +204,7 @@ export class RiskEngine {
       return {
         allowed: false,
         status: 'NO_TRADE',
-        mode: 'PAPER',
+        mode: this.mode,
         size: 0,
         stopCheck,
         limitCheck,
@@ -207,7 +217,9 @@ export class RiskEngine {
       instrument || marketData?.instrument || {};
 
     const sizing = this.sizer.calculate({
-      virtualEquity: Number(account.equity),
+      virtualEquity: this.mode === 'PAPER' ? Number(account.equity) : undefined,
+      accountEquity: this.mode === 'PAPER' ? undefined : Number(account.equity),
+      mode: this.mode,
       entryPrice: entry,
       stopLoss: stop,
       instrument: instrumentData,
@@ -218,7 +230,7 @@ export class RiskEngine {
       return {
         allowed: false,
         status: 'NO_TRADE',
-        mode: 'PAPER',
+        mode: this.mode,
         size: 0,
         sizing,
         reasons: [sizing.reason]
@@ -227,10 +239,19 @@ export class RiskEngine {
 
     const equity = Number(account.equity);
     const proposedRisk = Number(sizing.estimatedRisk);
+    if (this.exposure) {
+      const exposureAmount = Number(plan.exposureAmount ?? (Number(instrumentData.exposurePerLot) * sizing.size));
+      const exposureCheck = this.exposure.evaluate({ positions, symbol: candidate.symbol, proposedExposure: exposureAmount, mode: this.mode });
+      if (!exposureCheck.allowed) return { allowed: false, status: 'NO_TRADE', mode: this.mode, size: 0, sizing, exposure: exposureCheck, reasons: exposureCheck.reasons };
+    } else if (this.mode !== 'PAPER') {
+      return { allowed: false, status: 'NO_TRADE', mode: this.mode, size: 0, sizing, reasons: ['EXPOSURE_POLICY_UNAVAILABLE'] };
+    }
 
-    const open = positions.filter(
-      position => position?.status === 'OPEN'
-    );
+
+    const open = positions.filter(position => position?.status === 'OPEN' && (position.mode || 'PAPER') === this.mode);
+    if (positions.some(position => position?.status === 'OPEN' && position.mode && position.mode !== this.mode)) {
+      return { allowed: false, status: 'NO_TRADE', mode: this.mode, size: 0, reasons: ['CROSS_MODE_POSITION_PRESENT'] };
+    }
 
     const riskOf = position =>
       Number(position.riskAmount);
@@ -247,7 +268,7 @@ export class RiskEngine {
       return {
         allowed: false,
         status: 'NO_TRADE',
-        mode: 'PAPER',
+        mode: this.mode,
         size: 0,
         reasons: ['INVALID_ACCOUNT_EQUITY_OR_RISK']
       };
@@ -262,7 +283,7 @@ export class RiskEngine {
       return {
         allowed: false,
         status: 'NO_TRADE',
-        mode: 'PAPER',
+        mode: this.mode,
         size: 0,
         reasons: [
           'EXISTING_POSITION_RISK_OR_MARGIN_UNKNOWN'
@@ -298,7 +319,7 @@ export class RiskEngine {
       reasons.push('INSTRUMENT_OPEN_RISK_LIMIT');
     }
 
-    if (proposedRisk > equity * 0.005) {
+    if (proposedRisk > equity * this.sizer.maxRiskFraction) {
       reasons.push('POSITION_RISK_LIMIT');
     }
 
@@ -313,7 +334,7 @@ export class RiskEngine {
       return {
         allowed: false,
         status: 'NO_TRADE',
-        mode: 'PAPER',
+        mode: this.mode,
         size: 0,
         sizing,
         reasons: [
@@ -356,7 +377,7 @@ export class RiskEngine {
     return {
       allowed: reasons.length === 0,
       status: reasons.length ? 'NO_TRADE' : 'APPROVED',
-      mode: 'PAPER',
+      mode: this.mode,
       size: reasons.length ? 0 : sizing.size,
       riskAmount: proposedRisk,
       marginUsed: proposedMargin,

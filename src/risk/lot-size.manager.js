@@ -1,18 +1,47 @@
 // ===============================================
 // File: src/risk/lot-size.manager.js
-// Purpose: PAPER sizing from actual broker-reported contract specifications.
+// Purpose: Account- and broker-aware position sizing; missing economics block.
 // ===============================================
+const MODES = new Set(['PAPER', 'DEMO', 'LIVE']);
+const finitePositive = value => Number.isFinite(Number(value)) && Number(value) > 0;
+
 export class LotSizeManager {
-  constructor({riskFraction=0.005,maxRiskFraction=0.005}={}) { if(!Number.isFinite(riskFraction)||riskFraction<=0||riskFraction>0.005||!Number.isFinite(maxRiskFraction)||riskFraction>maxRiskFraction||maxRiskFraction>0.005)throw new Error('Risk fraction must not exceed the approved 0.5% limit.');this.config={riskFraction,maxRiskFraction}; }
-  calculate({virtualEquity,entryPrice,stopLoss,instrument={},accountCurrency}={}) {
-    const equity=Number(virtualEquity),entry=Number(entryPrice),stop=Number(stopLoss),distance=Math.abs(entry-stop);
-    if(![equity,entry,stop].every(Number.isFinite)||equity<=0||entry<=0||stop<=0||distance<=0)return {allowed:false,size:0,reason:'INVALID_SIZING_INPUT'};
-    const tickSize=Number(instrument.tickSize),tickValue=Number(instrument.tickValuePerLot),minimum=Number(instrument.minimumLot),maximum=Number(instrument.maximumLot),step=Number(instrument.lotStep);
-    if(!instrument.contractSize||!accountCurrency||instrument.accountCurrency!==accountCurrency||![tickSize,tickValue,minimum,maximum,step].every(Number.isFinite)||tickSize<=0||tickValue<=0||minimum<=0||maximum<minimum||step<=0)return {allowed:false,size:0,reason:'MISSING_OR_INVALID_BROKER_CONTRACT_SPECIFICATIONS'};
-    const lossPerLot=(distance/tickSize)*tickValue;if(!Number.isFinite(lossPerLot)||lossPerLot<=0)return {allowed:false,size:0,reason:'INVALID_TICK_ECONOMICS'};
-    const riskBudget=equity*this.config.riskFraction,raw=riskBudget/lossPerLot,stepped=Math.floor((raw+Number.EPSILON)/step)*step,size=Number(Math.min(maximum,stepped).toFixed(8)),minimumRisk=lossPerLot*minimum;
-    if(size<minimum||minimumRisk>riskBudget+1e-10)return {allowed:false,size:0,riskBudget,minimumRisk,reason:'MINIMUM_LOT_EXCEEDS_RISK_BUDGET'};
-    return {allowed:true,size,riskBudget,estimatedRisk:lossPerLot*size,riskFraction:this.config.riskFraction,mode:'PAPER',virtualOnly:true,contractSpecifications:{tickSize,tickValuePerLot:tickValue,contractSize:instrument.contractSize}};
+  constructor({ mode = 'PAPER', riskFraction, maxRiskFraction, paperRiskFraction = 0.005 } = {}) {
+    if (!MODES.has(mode)) throw new Error('Unsupported sizing mode.');
+    if (mode === 'PAPER') {
+      const fraction = riskFraction ?? paperRiskFraction;
+      const maximum = maxRiskFraction ?? paperRiskFraction;
+      if (!finitePositive(fraction) || !finitePositive(maximum) || fraction > maximum || maximum > 0.005) throw new Error('PAPER risk fraction must be positive and no greater than its configured 0.5% ceiling.');
+      this.riskFraction = fraction; this.maxRiskFraction = maximum;
+    } else {
+      if (!finitePositive(riskFraction) || !finitePositive(maxRiskFraction) || riskFraction > maxRiskFraction) throw new Error(`${mode} risk fractions must be explicitly configured; PAPER defaults are not inherited.`);
+      this.riskFraction = riskFraction; this.maxRiskFraction = maxRiskFraction;
+    }
+    this.mode = mode;
+  }
+
+  calculate({ virtualEquity, accountEquity, equity, entryPrice, stopLoss, instrument = {}, accountCurrency, mode = this.mode } = {}) {
+    if (mode !== this.mode) return { allowed: false, size: 0, mode, reason: 'MODE_MISMATCH' };
+    const availableEquity = mode === 'PAPER' ? Number(virtualEquity ?? equity) : Number(accountEquity ?? equity);
+    const entry = Number(entryPrice), stop = Number(stopLoss), distance = Math.abs(entry - stop);
+    if (![availableEquity, entry, stop].every(Number.isFinite) || availableEquity <= 0 || entry <= 0 || stop <= 0 || distance <= 0) return { allowed: false, size: 0, mode, reason: 'INVALID_SIZING_INPUT' };
+    const tickSize = Number(instrument.tickSize), tickValue = Number(instrument.tickValuePerLot ?? instrument.tickValue), minimum = Number(instrument.minimumLot ?? instrument.volumeMin), maximum = Number(instrument.maximumLot ?? instrument.volumeMax), step = Number(instrument.lotStep ?? instrument.volumeStep);
+    const profitCurrency = String(instrument.profitCurrency || '').trim();
+    const conversionRate = instrument.accountCurrencyConversionRate == null ? null : Number(instrument.accountCurrencyConversionRate);
+    if (!finitePositive(instrument.contractSize) || !finitePositive(tickSize) || !finitePositive(tickValue) || !finitePositive(minimum) || !finitePositive(maximum) || maximum < minimum || !finitePositive(step) || !accountCurrency || !profitCurrency || !finitePositive(conversionRate ?? (profitCurrency === accountCurrency ? 1 : NaN))) {
+      return { allowed: false, size: 0, mode, reason: 'MISSING_OR_INVALID_BROKER_ECONOMICS', required: ['equity', 'tickSize', 'tickValuePerLot', 'contractSize', 'profitCurrency', 'accountCurrencyConversionRate', 'minimumLot', 'maximumLot', 'lotStep'] };
+    }
+    const conversion = conversionRate ?? 1;
+    const lossPerLot = (distance / tickSize) * tickValue * conversion;
+    if (!finitePositive(lossPerLot)) return { allowed: false, size: 0, mode, reason: 'INVALID_TICK_ECONOMICS' };
+    const riskBudget = availableEquity * this.riskFraction;
+    const rawSize = riskBudget / lossPerLot;
+    const steppedSize = Math.floor((rawSize + Number.EPSILON) / step) * step;
+    const size = Number(Math.min(maximum, steppedSize).toFixed(8));
+    const minimumRisk = lossPerLot * minimum;
+    if (size < minimum || minimumRisk > riskBudget + 1e-10) return { allowed: false, size: 0, mode, riskBudget, minimumRisk, reason: 'MINIMUM_LOT_EXCEEDS_RISK_BUDGET' };
+    const estimatedRisk = lossPerLot * size;
+    return { allowed: true, size, rawSize, roundedDownToBrokerStep: size !== rawSize, riskBudget, estimatedRisk, riskFraction: this.riskFraction, mode, virtualOnly: mode === 'PAPER', accountCurrency, profitCurrency, conversionRate: conversion, contractSpecifications: { tickSize, tickValuePerLot: tickValue, contractSize: Number(instrument.contractSize), minimumLot: minimum, maximumLot: maximum, lotStep: step } };
   }
 }
 export default LotSizeManager;

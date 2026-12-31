@@ -1,29 +1,76 @@
 // ===============================================
 // File: src/risk/safety.guard.js
-// Purpose: Final fail-closed PAPER gate for controls, readiness and data freshness.
+// Purpose: Fail-closed mode, account binding, emergency and freshness gates.
 // ===============================================
+const MODES = new Set(['PAPER', 'DEMO', 'LIVE']);
+
 export class SafetyGuard {
-  constructor({ mode = 'PAPER', controlsProvider, readinessCheck, freshnessCheck, duplicateCheck, settingsValidator } = {}) {
-    this.mode = mode; this.controlsProvider = controlsProvider; this.readinessCheck = readinessCheck; this.freshnessCheck = freshnessCheck; this.duplicateCheck = duplicateCheck; this.settingsValidator = settingsValidator;
+  constructor({ mode = 'PAPER', controlsProvider, readinessCheck, freshnessCheck, duplicateCheck, settingsValidator, accountBindingCheck, connectorHealthCheck, emergencyStopProvider } = {}) {
+    if (!MODES.has(mode)) throw new Error('Unsupported safety-guard mode.');
+    this.mode = mode;
+    this.controlsProvider = controlsProvider;
+    this.readinessCheck = readinessCheck;
+    this.freshnessCheck = freshnessCheck;
+    this.duplicateCheck = duplicateCheck;
+    this.settingsValidator = settingsValidator;
+    this.accountBindingCheck = accountBindingCheck;
+    this.connectorHealthCheck = connectorHealthCheck;
+    this.emergencyStopProvider = emergencyStopProvider;
   }
+
   async evaluate(context = {}) {
     const reasons = [];
-    if (this.mode !== 'PAPER' || context.mode && context.mode !== 'PAPER') reasons.push('UNSUPPORTED_MODE');
+    const mode = context.mode || this.mode;
+    if (!MODES.has(mode) || mode !== this.mode) reasons.push('MODE_MISMATCH');
+    const checks = [
+      ['readiness', this.readinessCheck, 'NOT_READY'],
+      ['freshness', this.freshnessCheck, 'STALE_DATA'],
+      ['duplicate', this.duplicateCheck, 'DUPLICATE_CANDIDATE'],
+      ['settings', this.settingsValidator, 'INVALID_SETTINGS'],
+      ['accountBinding', this.accountBindingCheck, 'ACCOUNT_BINDING_FAILED'],
+      ['connectorHealth', this.connectorHealthCheck, 'CONNECTOR_NOT_READY']
+    ];
+
     if (typeof this.controlsProvider !== 'function') reasons.push('CONTROLS_UNAVAILABLE');
     else {
-      try { const controls = await this.controlsProvider(); if (controls?.enabled !== true) reasons.push('BOT_DISABLED'); if (controls?.paused === true) reasons.push('MANUALLY_PAUSED'); if (controls?.emergencyStop === true) reasons.push('EMERGENCY_STOP'); if (controls?.mode && controls.mode !== 'PAPER') reasons.push('UNSUPPORTED_MODE'); }
-      catch { reasons.push('CONTROLS_UNAVAILABLE'); }
+      try {
+        const controls = await this.controlsProvider({ mode, context });
+        if (controls?.enabled !== true) reasons.push('BOT_DISABLED');
+        if (controls?.paused === true) reasons.push('MANUALLY_PAUSED');
+        if (controls?.emergencyStop === true) reasons.push('EMERGENCY_STOP');
+        if (controls?.mode && controls.mode !== mode) reasons.push('MODE_MISMATCH');
+      } catch { reasons.push('CONTROLS_UNAVAILABLE'); }
     }
-    for (const [name, fn, code] of [['readiness', this.readinessCheck, 'NOT_READY'], ['freshness', this.freshnessCheck, 'STALE_DATA'], ['duplicate', this.duplicateCheck, 'DUPLICATE_CANDIDATE'], ['settings', this.settingsValidator, 'INVALID_SETTINGS']]) {
-      if (typeof fn !== 'function') { reasons.push(`${name.toUpperCase()}_CHECK_UNAVAILABLE`); continue; }
-      try { const result = await fn(context); if (name === 'duplicate' ? result === true : result !== true) reasons.push(code); }
-      catch { reasons.push(`${name.toUpperCase()}_CHECK_FAILED`); }
+
+    if (typeof this.emergencyStopProvider !== 'function') {
+      reasons.push('EMERGENCY_STOP_STATE_UNAVAILABLE');
+    } else {
+      try { if (await this.emergencyStopProvider({ mode, context }) !== false) reasons.push('EMERGENCY_STOP_STATE_UNCONFIRMED_OR_ACTIVE'); }
+      catch { reasons.push('EMERGENCY_STOP_STATE_UNAVAILABLE'); }
     }
-    return { allowed: reasons.length === 0, mode: 'PAPER', reasons };
+
+    for (const [name, fn, code] of checks) {
+      if (typeof fn !== 'function') {
+        // Account/connector checks are mandatory for DEMO/LIVE; optional legacy
+        // checks remain fail-closed too because the caller cannot prove readiness.
+        reasons.push(`${name.toUpperCase()}_CHECK_UNAVAILABLE`);
+        continue;
+      }
+      try {
+        const result = await fn({ ...context, mode });
+        if (name === 'duplicate' ? result === true : result !== true) reasons.push(code);
+      } catch { reasons.push(`${name.toUpperCase()}_CHECK_FAILED`); }
+    }
+    return { allowed: reasons.length === 0, mode, readiness: reasons.length ? 'BLOCKED' : 'READY', reasons };
   }
+
   async assertAllowed(context = {}) {
     const result = await this.evaluate(context);
-    if (!result.allowed) { const error = new Error(`Simulation blocked: ${result.reasons.join(', ')}`); error.code = 'SAFETY_GATE_BLOCKED'; error.reasons = result.reasons; throw error; }
+    if (!result.allowed) {
+      const error = new Error(`Risk/safety gate blocked: ${result.reasons.join(', ')}`);
+      error.code = 'SAFETY_GATE_BLOCKED'; error.reasons = result.reasons; error.mode = result.mode;
+      throw error;
+    }
     return result;
   }
 }
