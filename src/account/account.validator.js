@@ -1,179 +1,33 @@
-// ===============================================
-// File: src/account/account.validator.js
-// Purpose: Validates virtual account metadata and state
-// ===============================================
-
-const REQUIRED_ACCOUNT_FIELDS = [
- 'accountId',
- 'currency',
- 'initialBalance',
- 'balance',
- 'equity',
- 'realizedPnl',
- 'unrealizedPnl',
- 'createdAt',
- 'updatedAt'
-];
-
-const isFiniteNumber = (value) =>
- typeof value === 'number' && Number.isFinite(value);
-
-export function validateAccount(account) {
- const errors = [];
- 
- if (!account || typeof account !== 'object' || Array.isArray(account)) {
-  return {
-   valid: false,
-   errors: ['Account must be a valid object.']
-  };
- }
- 
- for (const field of REQUIRED_ACCOUNT_FIELDS) {
-  if (account[field] === undefined || account[field] === null) {
-   errors.push(`Missing required field: ${field}`);
+// Account validation shared by the isolated PAPER ledger and broker snapshots.
+const finite = value => typeof value === 'number' && Number.isFinite(value);
+const timestamp = value => typeof value === 'string' && Number.isFinite(Date.parse(value));
+export function validateAccount(account, { mode = account?.mode || 'PAPER' } = {}) {
+  const errors=[];
+  if (!account || typeof account !== 'object' || Array.isArray(account)) return {valid:false,errors:['Account must be an object.']};
+  for (const key of ['accountId','currency','balance','equity','createdAt','updatedAt']) if (account[key] === undefined || account[key] === null) errors.push(`Missing required field: ${key}`);
+  if (typeof account.accountId !== 'string' || !account.accountId.trim()) errors.push('accountId must be a non-empty string.');
+  if (typeof account.currency !== 'string' || !/^[A-Z]{3}$/.test(account.currency)) errors.push('currency must be a three-letter uppercase code.');
+  for (const key of ['balance','equity']) if (!finite(account[key]) || account[key] < 0) errors.push(`${key} must be a non-negative finite number.`);
+  for (const key of ['realizedPnl','unrealizedPnl']) if (account[key] !== undefined && !finite(account[key])) errors.push(`${key} must be finite when provided.`);
+  if (!timestamp(account.createdAt) || !timestamp(account.updatedAt)) errors.push('Account timestamps must be valid ISO-compatible timestamps.');
+  if (mode === 'PAPER') {
+    for (const key of ['initialBalance','realizedPnl','unrealizedPnl']) if (!finite(account[key])) errors.push(`${key} must be finite for a PAPER account.`);
+    if (finite(account.initialBalance) && finite(account.realizedPnl) && finite(account.balance) && Math.abs(account.balance-account.initialBalance-account.realizedPnl)>1e-6) errors.push('PAPER balance does not reconcile with initial balance and realized P&L.');
+    if (finite(account.balance) && finite(account.unrealizedPnl) && finite(account.equity) && Math.abs(account.equity-account.balance-account.unrealizedPnl)>1e-6) errors.push('PAPER equity does not reconcile with balance and unrealized P&L.');
+    if (account.accountId !== 'virtual' && account.accountId !== 'paper' && account.virtual !== true) errors.push('PAPER account must be explicitly identified as virtual.');
+  } else {
+    if (account.accountId === 'virtual' || account.virtual === true) errors.push('Broker account cannot use the virtual account identity.');
+    if (typeof account.broker !== 'string' || !account.broker.trim()) errors.push('Broker account snapshot requires broker identity.');
+    if (typeof account.accountType !== 'string' || !['DEMO','LIVE','UNKNOWN'].includes(account.accountType)) errors.push('Broker accountType must be DEMO, LIVE or UNKNOWN.');
+    if (account.mode !== mode) errors.push('Broker account mode does not match the requested mode.');
+    if (['DEMO','LIVE'].includes(account.accountType) && account.accountType !== mode) errors.push('Broker account type does not match the requested mode.');
+    if (account.margin !== undefined && (!finite(account.margin)||account.margin<0)) errors.push('margin must be non-negative and finite when supplied.');
+    if (account.freeMargin !== undefined && (!finite(account.freeMargin)||account.freeMargin<0)) errors.push('freeMargin must be non-negative and finite when supplied.');
+    if (account.leverage !== undefined && (!finite(account.leverage)||account.leverage<=0)) errors.push('leverage must be positive and finite when supplied.');
   }
- }
- 
- if (typeof account.accountId !== 'string' || !account.accountId.trim()) {
-  errors.push('Invalid accountId.');
- }
- 
- if (typeof account.currency !== 'string' || !/^[A-Z]{3}$/.test(account.currency)) {
-  errors.push('Account currency must be a three-letter uppercase currency code.');
- }
- 
- const numericFields = [
-  'initialBalance',
-  'balance',
-  'equity',
-  'realizedPnl',
-  'unrealizedPnl'
- ];
- 
- for (const field of numericFields) {
-  if (!isFiniteNumber(account[field])) {
-   errors.push(`${field} must be a finite number.`);
-  }
- }
- 
- if (
-  isFiniteNumber(account.initialBalance) &&
-  account.initialBalance < 0
- ) {
-  errors.push('Initial balance cannot be negative.');
- }
- 
- if (
-  isFiniteNumber(account.balance) &&
-  account.balance < 0
- ) {
-  errors.push('Virtual cash balance cannot be negative.');
- }
- 
- if (
-  isFiniteNumber(account.balance) &&
-  isFiniteNumber(account.realizedPnl) &&
-  isFiniteNumber(account.initialBalance) &&
-  Math.abs(
-   account.balance -
-   (account.initialBalance + account.realizedPnl)
-  ) > 0.000001
- ) {
-  errors.push('Balance does not reconcile with initial balance and realized P&L.');
- }
- 
- if (
-  isFiniteNumber(account.equity) &&
-  isFiniteNumber(account.balance) &&
-  isFiniteNumber(account.unrealizedPnl) &&
-  Math.abs(
-   account.equity -
-   (account.balance + account.unrealizedPnl)
-  ) > 0.000001
- ) {
-  errors.push('Equity does not reconcile with balance and unrealized P&L.');
- }
- 
- if (
-  typeof account.createdAt !== 'string' ||
-  !Number.isFinite(Date.parse(account.createdAt))
- ) {
-  errors.push('Invalid createdAt timestamp.');
- }
- 
- if (
-  typeof account.updatedAt !== 'string' ||
-  !Number.isFinite(Date.parse(account.updatedAt))
- ) {
-  errors.push('Invalid updatedAt timestamp.');
- }
- 
- return {
-  valid: errors.length === 0,
-  errors
- };
+  return {valid:errors.length===0,errors};
 }
-
-export function validateInstrumentMetadata(metadata) {
- const errors = [];
- if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) return { valid: false, errors: ['Instrument metadata is required.'] };
- for (const field of ['tickSize', 'tickValuePerLot']) {
-  if (metadata[field] !== undefined && (typeof metadata[field] !== 'number' || !Number.isFinite(metadata[field]) || metadata[field] <= 0)) errors.push(`${field} must be a positive finite number.`);
- }
- if ((metadata.tickSize === undefined) !== (metadata.tickValuePerLot === undefined)) errors.push('tickSize and tickValuePerLot must be supplied together.');
- return { valid: errors.length === 0, errors };
-}
-
-export function assertValidAccount(account) {
- const result = validateAccount(account);
- 
- if (!result.valid) {
-  const error = new Error(
-   `Virtual account validation failed: ${result.errors.join('; ')}`
-  );
-  
-  error.code = 'INVALID_VIRTUAL_ACCOUNT';
-  error.details = result.errors;
-  
-  throw error;
- }
- 
- return account;
-}
-
-export function validateAccountMetadata(metadata) {
- const errors = [];
- 
- if (!metadata || typeof metadata !== 'object') {
-  return {
-   valid: false,
-   errors: ['Account metadata is required.']
-  };
- }
- 
- if (
-  typeof metadata.accountId !== 'string' ||
-  !metadata.accountId.trim()
- ) {
-  errors.push('A valid accountId is required.');
- }
- 
- if (
-  typeof metadata.currency !== 'string' ||
-  !metadata.currency.trim()
- ) {
-  errors.push('A valid currency is required.');
- }
- 
- return {
-  valid: errors.length === 0,
-  errors
- };
-}
-
-export default {
- validateAccount,
- assertValidAccount,
- validateAccountMetadata,
- validateInstrumentMetadata
-};
+export function assertValidAccount(account, options) { const result=validateAccount(account,options); if(!result.valid){const e=new Error(`Account validation failed: ${result.errors.join('; ')}`);e.code='INVALID_ACCOUNT';e.details=result.errors;throw e;} return account; }
+export function validateAccountMetadata(metadata) { const errors=[]; if(!metadata||typeof metadata!=='object'||Array.isArray(metadata)) return {valid:false,errors:['Account metadata is required.']}; if(typeof metadata.accountId!=='string'||!metadata.accountId.trim())errors.push('A valid accountId is required.'); if(typeof metadata.currency!=='string'||!/^[A-Z]{3}$/.test(metadata.currency))errors.push('A valid three-letter currency is required.'); return {valid:errors.length===0,errors}; }
+export function validateInstrumentMetadata(metadata) { const errors=[]; if(!metadata||typeof metadata!=='object'||Array.isArray(metadata))return {valid:false,errors:['Instrument metadata is required.']}; for(const k of ['tickSize','tickValuePerLot','contractSize','volumeMin','volumeMax','volumeStep']) if(metadata[k]!==undefined&&(!finite(metadata[k])||metadata[k]<=0))errors.push(`${k} must be positive and finite.`); if((metadata.tickSize===undefined)!==(metadata.tickValuePerLot===undefined))errors.push('tickSize and tickValuePerLot must be supplied together.'); if(metadata.volumeMin!==undefined&&metadata.volumeMax!==undefined&&metadata.volumeMin>metadata.volumeMax)errors.push('volumeMin cannot exceed volumeMax.'); return {valid:errors.length===0,errors}; }
+export default {validateAccount,assertValidAccount,validateAccountMetadata,validateInstrumentMetadata};

@@ -1,118 +1,15 @@
-// ===============================================
-// File: src/account/equity.monitor.js
-// Purpose: Calculates virtual equity including open simulated P&L
-// ===============================================
-
-import { assertValidAccount } from './account.validator.js';
-
+// Computes PAPER equity and validates separately supplied broker equity snapshots.
+import {assertValidAccount} from './account.validator.js';
 export class EquityMonitor {
- constructor() {
-  this.account = null;
-  this.openPositions = new Map();
- }
- 
- initialize(account) {
-  assertValidAccount(account);
-  
-  this.account = structuredClone(account);
-  this.openPositions.clear();
-  
-  return this.getSnapshot();
- }
- 
- ensureInitialized() {
-  if (!this.account) {
-   throw new Error('Equity monitor has not been initialized.');
-  }
- }
- 
- updatePosition(positionId, unrealizedPnl) {
-  this.ensureInitialized();
-  
-  if (typeof positionId !== 'string' || !positionId.trim()) {
-   throw new Error('A valid virtual position ID is required.');
-  }
-  
-  if (
-   typeof unrealizedPnl !== 'number' ||
-   !Number.isFinite(unrealizedPnl)
-  ) {
-   throw new Error('Unrealized P&L must be a finite number.');
-  }
-  
-  this.openPositions.set(positionId, unrealizedPnl);
-  
-  return this.recalculate();
- }
- 
- removePosition(positionId) {
-  this.ensureInitialized();
-  
-  this.openPositions.delete(positionId);
-  
-  return this.recalculate();
- }
- 
- replacePositions(positions) {
-  this.ensureInitialized();
-  
-  if (!Array.isArray(positions)) {
-   throw new Error('Positions must be provided as an array.');
-  }
-  
-  const nextPositions = new Map();
-  
-  for (const position of positions) {
-   if (
-    !position ||
-    (position.mode && position.mode !== 'PAPER') ||
-    typeof position.positionId !== 'string' ||
-    !position.positionId.trim() ||
-    typeof position.unrealizedPnl !== 'number' ||
-    !Number.isFinite(position.unrealizedPnl)
-   ) {
-    throw new Error('Invalid virtual position supplied.');
-   }
-   
-   if (nextPositions.has(position.positionId)) throw new Error('Duplicate virtual position ID supplied.');
-   nextPositions.set(position.positionId, position.unrealizedPnl);
-  }
-  
-  this.openPositions = nextPositions;
-  
-  return this.recalculate();
- }
- 
- recalculate() {
-  this.ensureInitialized();
-  
-  let unrealizedPnl = 0;
-  
-  for (const value of this.openPositions.values()) {
-   unrealizedPnl += value;
-  }
-  
-  this.account.unrealizedPnl = unrealizedPnl;
-  this.account.equity = this.account.balance + unrealizedPnl;
-  this.account.updatedAt = new Date().toISOString();
-  
-  return this.getSnapshot();
- }
- 
- getSnapshot() {
-  this.ensureInitialized();
-  
-  return {
-   accountId: this.account.accountId,
-   currency: this.account.currency,
-   balance: this.account.balance,
-   equity: this.account.equity,
-   realizedPnl: this.account.realizedPnl,
-   unrealizedPnl: this.account.unrealizedPnl,
-   openPositionsCount: this.openPositions.size,
-   updatedAt: this.account.updatedAt
-  };
- }
+ constructor(){this.account=null;this.openPositions=new Map();this.brokerSnapshot=null;}
+ initialize(account){assertValidAccount(account,{mode:'PAPER'});this.account=structuredClone(account);this.openPositions.clear();return this.getSnapshot();}
+ ensureInitialized(){if(!this.account)throw new Error('PAPER equity monitor has not been initialized.');}
+ updatePosition(positionId,unrealizedPnl){this.ensureInitialized();if(typeof positionId!=='string'||!positionId.trim()||typeof unrealizedPnl!=='number'||!Number.isFinite(unrealizedPnl))throw new Error('A valid virtual position ID and finite P&L are required.');this.openPositions.set(positionId,unrealizedPnl);return this.recalculate();}
+ removePosition(positionId){this.ensureInitialized();this.openPositions.delete(positionId);return this.recalculate();}
+ replacePositions(positions){this.ensureInitialized();if(!Array.isArray(positions))throw new Error('Positions must be an array.');const next=new Map();for(const p of positions){if(!p||(p.mode&&p.mode!=='PAPER')||typeof p.positionId!=='string'||!p.positionId.trim()||typeof p.unrealizedPnl!=='number'||!Number.isFinite(p.unrealizedPnl)||next.has(p.positionId))throw new Error('Invalid or duplicate virtual position.');next.set(p.positionId,p.unrealizedPnl);}this.openPositions=next;return this.recalculate();}
+ acceptBrokerSnapshot(snapshot,{mode,expectedAccountId,authenticatedAccountId}={}){if(!['DEMO','LIVE'].includes(mode)||snapshot?.mode!==mode)throw new Error('Broker equity snapshot mode mismatch.');if(!expectedAccountId||expectedAccountId!==authenticatedAccountId||String(snapshot.accountId)!==String(expectedAccountId))throw new Error('Broker equity account binding mismatch.');for(const k of ['balance','equity'])if(typeof snapshot[k]!=='number'||!Number.isFinite(snapshot[k])||snapshot[k]<0)throw new Error(`${k} must be non-negative and finite.`);if(snapshot.margin!==undefined&&(!Number.isFinite(snapshot.margin)||snapshot.margin<0))throw new Error('margin must be non-negative and finite.');if(snapshot.freeMargin!==undefined&&(!Number.isFinite(snapshot.freeMargin)||snapshot.freeMargin<0))throw new Error('freeMargin must be non-negative and finite.');this.brokerSnapshot={mode,accountId:snapshot.accountId,balance:snapshot.balance,equity:snapshot.equity,unrealizedPnl:Number.isFinite(snapshot.unrealizedPnl)?snapshot.unrealizedPnl:null,margin:snapshot.margin??null,freeMargin:snapshot.freeMargin??null,updatedAt:new Date().toISOString()};return structuredClone(this.brokerSnapshot);}
+ getBrokerSnapshot(){return this.brokerSnapshot?structuredClone(this.brokerSnapshot):null;}
+ recalculate(){this.ensureInitialized();const unrealizedPnl=[...this.openPositions.values()].reduce((sum,v)=>sum+v,0);this.account.unrealizedPnl=unrealizedPnl;this.account.equity=this.account.balance+unrealizedPnl;this.account.updatedAt=new Date().toISOString();return this.getSnapshot();}
+ getSnapshot(){this.ensureInitialized();return {accountId:this.account.accountId,currency:this.account.currency,balance:this.account.balance,equity:this.account.equity,realizedPnl:this.account.realizedPnl,unrealizedPnl:this.account.unrealizedPnl,openPositionsCount:this.openPositions.size,updatedAt:this.account.updatedAt,mode:'PAPER'};}
 }
-
 export default EquityMonitor;
