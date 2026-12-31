@@ -10,6 +10,7 @@ import { calculateMACD } from '../indicators/macd.js';
 import { calculateATR } from '../indicators/atr.js';
 import { calculateADX } from '../indicators/adx.js';
 import { createHash } from 'node:crypto';
+import { environment } from '../config/environment.js';
 
 function latestCompleted(candles) {
   const now = Date.now();
@@ -32,7 +33,7 @@ function analyzeSeries(symbol, timeframe, candles) {
       availableCandles: rows.length,
       requiredCandles: minimum,
       evaluatedAt: new Date().toISOString(),
-      mode: 'PAPER'
+      mode: environment.defaultMode
     };
   }
 
@@ -55,7 +56,7 @@ function analyzeSeries(symbol, timeframe, candles) {
 
   return {
     status: 'READY',
-    mode: 'PAPER',
+    mode: environment.defaultMode,
     symbol,
     timeframe,
     candleId: latest.candleId,
@@ -125,7 +126,7 @@ export class MarketAnalysisService {
 
     const m5 = latestCompleted(m5Rows);
     if (!m5.length) {
-      return { status: 'WAITING_FOR_M5', symbol, mode: 'PAPER' };
+      return { status: 'WAITING_FOR_M5', symbol, mode: environment.defaultMode };
     }
 
     const latestM5 = m5.at(-1);
@@ -155,7 +156,7 @@ export class MarketAnalysisService {
         symbol,
         M5: m5Analysis.status,
         M15: m15Analysis.status,
-        mode: 'PAPER'
+        mode: environment.defaultMode
       };
     }
 
@@ -188,9 +189,9 @@ export class MarketAnalysisService {
         reason: brainResult?.reason || 'BRAIN_PIPELINE_NOT_CONFIGURED_OR_NOT_READY',
         rejectionReasons: [brainResult?.reason || 'BRAIN_PIPELINE_NOT_CONFIGURED_OR_NOT_READY'],
         configVersion: '1.0',
-        executionMode: 'PAPER',
+        executionMode: environment.defaultMode,
         createdAt: new Date().toISOString(),
-        mode: 'PAPER'
+        mode: environment.defaultMode
       };
     }
 
@@ -206,7 +207,7 @@ export class MarketAnalysisService {
       analysis: { M5: m5Analysis, M15: m15Analysis },
       brainResult,
       decision,
-      mode: 'PAPER',
+      mode: environment.defaultMode,
       processedAt: new Date().toISOString()
     };
   }
@@ -224,7 +225,7 @@ export class MarketAnalysisService {
 
     return {
       symbol,
-      mode: 'PAPER',
+      mode: environment.defaultMode,
       M5: m5,
       M15: m15,
       latest: {
