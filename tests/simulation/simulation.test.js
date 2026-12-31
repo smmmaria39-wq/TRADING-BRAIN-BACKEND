@@ -76,3 +76,11 @@ test('simulation results calculate drawdown from a chronological equity curve', 
   const result=new SimulationResults().summarizeEquityCurve([{timestamp:1,equity:100},{timestamp:2,equity:90},{timestamp:3,equity:110}]);
   assert.equal(result.maxDrawdown,10); assert.equal(result.maxDrawdownFraction,0.1); assert.equal(result.endingEquity,110);
 });
+
+test('PAPER account validator refuses broker snapshots and virtual account stays virtual', async () => {
+  const { validateAccount } = await import('../../src/account/account.validator.js');
+  const now = new Date().toISOString();
+  const virtual = {accountId:'virtual',virtual:true,mode:'PAPER',currency:'USD',initialBalance:100,balance:100,equity:100,realizedPnl:0,unrealizedPnl:0,createdAt:now,updatedAt:now};
+  assert.equal(validateAccount(virtual,{mode:'PAPER'}).valid,true);
+  assert.equal(validateAccount({...virtual,mode:'DEMO',accountId:'broker-1',virtual:false,broker:'MT5',accountType:'DEMO'},{mode:'PAPER'}).valid,false);
+});
