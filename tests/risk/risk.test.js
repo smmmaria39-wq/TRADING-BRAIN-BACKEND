@@ -79,3 +79,11 @@ test('backtest execution remains PAPER-only and rejects an unconfigured starting
   const engine=Object.create(PaperTradingEngine.prototype);engine.positions={list:async()=>[]};engine.account={snapshot:()=>({equity:10})};
   await assert.rejects(engine.runHistoricalBacktest({candles:[{timestamp:1,open:1,high:2,low:0.5,close:1}],evaluate:async()=>null}),/initial virtual equity/);
 });
+
+test('account mode validation rejects unknown broker mode and missing broker identity', async () => {
+  const { validateAccount } = await import('../../src/account/account.validator.js');
+  const base = { accountId:'broker-1', currency:'USD', balance:100, equity:100, broker:'MT5', accountType:'DEMO', mode:'DEMO', createdAt:new Date().toISOString(), updatedAt:new Date().toISOString() };
+  assert.equal(validateAccount(base, {mode:'DEMO'}).valid, true);
+  assert.equal(validateAccount({...base, broker:''}, {mode:'DEMO'}).valid, false);
+  assert.equal(validateAccount({...base, mode:'PAPER'}, {mode:'DEMO'}).valid, false);
+});
