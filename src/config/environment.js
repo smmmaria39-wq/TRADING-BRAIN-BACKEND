@@ -63,11 +63,24 @@ export function loadEnvironment(env = process.env) {
     .trim()
     .toUpperCase();
 
-  if (mode !== 'PAPER') {
-    throw new Error(
-      'DEFAULT_MODE must be PAPER. Live execution is not supported.'
-    );
+  if (!['PAPER', 'DEMO', 'LIVE'].includes(mode)) {
+    throw new Error('DEFAULT_MODE must be exactly PAPER, DEMO or LIVE.');
   }
+
+  const parseBoolean = (key, fallback = false) => {
+    const raw = env[key];
+    if (raw === undefined || String(raw).trim() === '') return fallback;
+    const normalized = String(raw).trim().toLowerCase();
+    if (normalized === 'true') return true;
+    if (normalized === 'false') return false;
+    throw new Error(`${key} must be true or false.`);
+  };
+
+  const executionPermissions = Object.freeze({
+    PAPER: parseBoolean('PAPER_EXECUTION_ENABLED', false),
+    DEMO: parseBoolean('DEMO_EXECUTION_ENABLED', false),
+    LIVE: parseBoolean('LIVE_EXECUTION_ENABLED', false)
+  });
 
   const timeframeList = list(
     env.DEFAULT_TIMEFRAMES || 'M5,M15'
@@ -157,6 +170,11 @@ export function loadEnvironment(env = process.env) {
 
     allowedOrigins: origins,
     defaultMode: mode,
+    runtimeMode: mode,
+    executionPermissions,
+    paperExecutionEnabled: executionPermissions.PAPER,
+    demoExecutionEnabled: executionPermissions.DEMO,
+    liveExecutionEnabled: executionPermissions.LIVE,
     defaultTimeframes: timeframeList,
     logLevel,
 
@@ -242,3 +260,9 @@ export function loadEnvironment(env = process.env) {
 // ===============================================
 
 export const environment = loadEnvironment();
+
+export function isExecutionEnabled(mode = environment.defaultMode) {
+  const normalized = String(mode || '').trim().toUpperCase();
+  if (!['PAPER', 'DEMO', 'LIVE'].includes(normalized)) return false;
+  return environment.executionPermissions[normalized] === true;
+}

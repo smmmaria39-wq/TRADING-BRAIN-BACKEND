@@ -1,7 +1,7 @@
 
 // ===============================================
 // File: src/config/brain.config.js
-// Purpose: Versioned, validated PAPER-only parameters.
+// Purpose: Versioned mode profiles; no DEMO/LIVE risk values are inferred.
 // ===============================================
 
 import { environment } from './environment.js';
@@ -87,24 +87,89 @@ export const PAPER_CONFIG = Object.freeze({
   simulationOnly: true
 });
 
+// DEMO and LIVE intentionally do not inherit PAPER sizing, thresholds or
+// execution assumptions. Until approved broker-specific policy is supplied,
+// these profiles identify the selected mode but remain policy-blocked.
+export const DEMO_CONFIG = Object.freeze({
+  mode: 'DEMO',
+  version: '1.0',
+  enabled: environment.demoExecutionEnabled,
+  policyConfigured: false,
+  readinessRequired: true,
+  simulationOnly: false,
+  blockingReason: 'DEMO_RISK_POLICY_NOT_CONFIGURED'
+});
+
 export const LIVE_CONFIG = Object.freeze({
   mode: 'LIVE',
-  enabled: false
+  version: '1.0',
+  enabled: environment.liveExecutionEnabled,
+  policyConfigured: false,
+  readinessRequired: true,
+  simulationOnly: false,
+  blockingReason: 'LIVE_RISK_POLICY_NOT_CONFIGURED'
 });
+
+export function getBrainConfigForMode(mode = environment.defaultMode) {
+  const normalized = String(mode || '').trim().toUpperCase();
+  if (normalized === 'PAPER') return PAPER_CONFIG;
+  if (normalized === 'DEMO') return DEMO_CONFIG;
+  if (normalized === 'LIVE') return LIVE_CONFIG;
+  throw new Error('Runtime mode must be PAPER, DEMO or LIVE.');
+}
+
+export function getModeReadiness(mode = environment.defaultMode) {
+  const config = getBrainConfigForMode(mode);
+  if (config.mode === 'PAPER') {
+    try { validateBrainConfig(config); return { mode: 'PAPER', ready: true, executionEnabled: environment.paperExecutionEnabled, reason: null }; }
+    catch (error) { return { mode: 'PAPER', ready: false, executionEnabled: false, reason: error.message, code: error.code || 'PAPER_CONFIG_INVALID' }; }
+  }
+  if (!config.enabled) return { mode: config.mode, ready: false, executionEnabled: false, reason: `${config.mode}_EXECUTION_DISABLED` };
+  return { mode: config.mode, ready: false, executionEnabled: false, reason: config.blockingReason };
+}
 
 // ===============================================
 // CONFIGURATION VALIDATION
 // ===============================================
 
 export function validateBrainConfig(config = PAPER_CONFIG) {
-  if (
-    config?.mode !== 'PAPER' ||
-    config?.simulationOnly !== true
-  ) {
-    throw new Error(
-      'Only isolated PAPER_CONFIG is supported.'
-    );
+  if (!config || !['PAPER', 'DEMO', 'LIVE'].includes(config.mode)) {
+    throw new Error('Brain configuration mode must be PAPER, DEMO or LIVE.');
   }
+  if (config.mode !== 'PAPER') {
+    if (config.policyConfigured !== true) {
+      throw Object.assign(new Error(`${config.mode} risk policy is not configured; trading must remain blocked.`), { code: 'MODE_POLICY_NOT_CONFIGURED', mode: config.mode });
+    }
+    const policy = config.risk;
+    const confidence = config.confidence;
+    if (!policy || !confidence || !confidence.weights || !confidence.thresholds) {
+      throw Object.assign(new Error(`${config.mode} confidence and risk policy are incomplete.`), { code: 'MODE_POLICY_INCOMPLETE', mode: config.mode });
+    }
+    const weights = Object.values(confidence.weights);
+    if (!weights.length || weights.some(value => !Number.isFinite(value) || value < 0) || Math.abs(weights.reduce((sum, value) => sum + value, 0) - 1) > 1e-9) {
+      throw Object.assign(new Error(`${config.mode} confidence weights must be finite and total 1.`), { code: 'MODE_CONFIDENCE_INVALID', mode: config.mode });
+    }
+    for (const key of ['riskPerPosition', 'maxDailyDrawdown', 'maxAggregateOpenRisk', 'maxRiskPerInstrument', 'maxTotalMarginUsage', 'maxInstrumentMarginUsage']) {
+      if (!Number.isFinite(policy[key]) || policy[key] <= 0 || policy[key] >= 1) {
+        throw Object.assign(new Error(`${config.mode} risk policy requires a valid ${key}.`), { code: 'MODE_RISK_POLICY_INVALID', mode: config.mode, field: key });
+      }
+    }
+    if (!Number.isFinite(policy.minimumRewardRisk) || policy.minimumRewardRisk <= 0) {
+      throw Object.assign(new Error(`${config.mode} minimumRewardRisk must be positive.`), { code: 'MODE_REWARD_RISK_INVALID', mode: config.mode });
+    }
+    if (!Number.isInteger(policy.maxOpenPositions) || policy.maxOpenPositions < 1) {
+      throw Object.assign(new Error(`${config.mode} maxOpenPositions must be a positive integer.`), { code: 'MODE_POSITION_LIMIT_INVALID', mode: config.mode });
+    }
+    const symbols = config.enabledInstruments || [];
+    for (const symbol of symbols) {
+      const economics = config.instrumentEconomicsBySymbol?.[symbol];
+      if (!economics || !['tickSize', 'tickValue', 'contractSize'].every(key => Number.isFinite(economics[key]) && economics[key] > 0)) {
+        throw Object.assign(new Error(`${config.mode} instrument economics are missing or invalid for ${symbol}.`), { code: 'MODE_INSTRUMENT_ECONOMICS_MISSING', mode: config.mode, symbol });
+      }
+    }
+    return true;
+  }
+  if (config.simulationOnly !== true) throw new Error('PAPER configuration must remain simulation-only.');
 
   const weights = config.confidence?.weights || {};
   const weightTotal = Object.values(weights)
@@ -204,43 +269,19 @@ export function validateBrainConfig(config = PAPER_CONFIG) {
     }
   }
 
-  if (LIVE_CONFIG.enabled !== false) {
-    throw new Error(
-      'LIVE execution must remain disabled.'
-    );
-  }
-
   return true;
 }
 
-validateBrainConfig();
-
 export const BRAIN_CONFIG = Object.freeze({
-  mode: 'PAPER',
-
-  timeframes: PAPER_CONFIG.timeframes,
-
-  configuredTimeframes: Object.freeze([
-    ...environment.defaultTimeframes
-  ]),
-
-  instruments: PAPER_CONFIG.enabledInstruments,
-
+  mode: environment.defaultMode,
+  timeframes: Object.freeze([...REQUIRED_TIMEFRAMES]),
+  configuredTimeframes: Object.freeze([...environment.defaultTimeframes]),
+  instruments: Object.freeze(getEnabledInstruments()),
   analysisTrigger: 'NEWLY_CLOSED_M5_CANDLE',
-
   requireLatestCompletedM15: true,
-
   maxActiveCandidatesPerInstrument: 1,
-
-  simulationOnly: true,
-
-  configVersion: PAPER_CONFIG_VERSION,
-
-  confidence: PAPER_CONFIG.confidence,
-
-  risk: PAPER_CONFIG.risk,
-
-  execution: PAPER_CONFIG.execution,
-
-  freshness: PAPER_CONFIG.freshness
+  simulationOnly: environment.defaultMode === 'PAPER',
+  configVersion: environment.defaultMode === 'PAPER' ? PAPER_CONFIG_VERSION : `${environment.defaultMode}-1.0`,
+  selectedModeProfile: getBrainConfigForMode(environment.defaultMode),
+  ...(environment.defaultMode === 'PAPER' ? { confidence: PAPER_CONFIG.confidence, risk: PAPER_CONFIG.risk, execution: PAPER_CONFIG.execution, freshness: PAPER_CONFIG.freshness } : {})
 });
