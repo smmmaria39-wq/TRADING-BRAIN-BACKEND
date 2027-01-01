@@ -164,7 +164,7 @@ export async function acknowledgeCommand(req, res) {
 export async function executionResult(req, res) {
   const connectorId = getAuthenticatedConnector(req);
   const service = getConnectorService(req);
-  const data = await service.recordExecutionResult({ connectorId, commandId: req.params.commandId, accountId: req.body.accountId, mode: req.body.mode, resultStatus: req.body.resultStatus, brokerResult: req.body.brokerResult });
+  const data = await service.recordExecutionResult({ connectorId, commandId: req.params.commandId, accountId: req.body.accountId, mode: req.body.mode, resultStatus: req.body.resultStatus, result: req.body.result, brokerResult: req.body.brokerResult });
   return respond(res, data);
 }
 
