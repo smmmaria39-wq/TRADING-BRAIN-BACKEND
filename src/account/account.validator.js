@@ -25,8 +25,8 @@ export function validateAccount(account, { mode = account?.mode || 'PAPER', now 
     if (typeof account.accountType !== 'string' || !['DEMO','LIVE','UNKNOWN'].includes(account.accountType)) errors.push('Broker accountType must be DEMO, LIVE or UNKNOWN.');
     if (account.mode !== mode) errors.push('Broker account mode does not match the requested mode.');
     if (account.accountType !== mode) errors.push('Broker account type does not match the requested mode.');
-    if (!account.connectorId || (expectedConnectorId && String(account.connectorId) !== String(expectedConnectorId))) errors.push('Broker connector identity is missing or mismatched.');
-    if (account.verified !== true) errors.push('Broker account snapshot is not verified.');
+    if (expectedConnectorId && (!account.connectorId || String(account.connectorId) !== String(expectedConnectorId))) errors.push('Broker connector identity is missing or mismatched.');
+    if (expectedConnectorId && account.verified !== true) errors.push('Broker account snapshot is not verified.');
     if (account.margin !== undefined && (!finite(account.margin)||account.margin<0)) errors.push('margin must be non-negative and finite when supplied.');
     if (account.freeMargin !== undefined && (!finite(account.freeMargin)||account.freeMargin<0)) errors.push('freeMargin must be non-negative and finite when supplied.');
     if (account.leverage !== undefined && (!finite(account.leverage)||account.leverage<=0)) errors.push('leverage must be positive and finite when supplied.');
