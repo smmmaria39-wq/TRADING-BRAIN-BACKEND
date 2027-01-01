@@ -22,7 +22,7 @@ export class RiskEngine {
     if (mode === 'PAPER') { maxAggregateRisk ??= 0.015; maxInstrumentRisk ??= 0.005; maxTotalMargin ??= 0.20; maxInstrumentMargin ??= 0.10; }
     if (![maxAggregateRisk, maxInstrumentRisk, maxTotalMargin, maxInstrumentMargin].every(value => Number.isFinite(value) && value > 0 && value < 1)) throw new Error(`${mode} risk and margin caps must be explicitly configured as positive fractions below 1; PAPER caps are not inherited.`);
     this.mode = mode;
-    if (mode !== 'PAPER' && !exposureManager) throw new TypeError(`${mode} requires an explicitly configured ExposureManager.`);
+    if (!exposureManager) throw new TypeError(`${mode} requires an explicitly configured ExposureManager; exposure cannot be skipped.`);
 
     for (const [name, value] of Object.entries({
       safetyGuard,
@@ -58,7 +58,7 @@ export class RiskEngine {
     this.drawdown = drawdownManager;
     this.limits = positionLimits;
     this.stops = stopLossManager;
-    this.exposure = exposureManager || null;
+    this.exposure = exposureManager;
 
     this.caps = {
       maxAggregateRisk,
@@ -78,12 +78,13 @@ export class RiskEngine {
     instrument
   } = {}) {
     const reasons = [];
-
+    if (!Array.isArray(positions) || !Array.isArray(activeCandidates)) return { allowed: false, status: 'NO_TRADE', mode: this.mode, size: 0, reasons: ['INVALID_POSITION_COLLECTION'] };
+    if (candidate && (typeof candidate.symbol !== 'string' || !candidate.symbol.trim())) return { allowed: false, status: 'NO_TRADE', mode: this.mode, size: 0, reasons: ['CANDIDATE_SYMBOL_MISSING'] };
     if (account && this.mode !== 'PAPER' && (account.verified !== true || !account.accountId || !account.connectorId || account.mode !== this.mode || account.accountType !== (this.mode === 'LIVE' ? 'REAL' : 'DEMO'))) {
       return { allowed: false, status: 'NO_TRADE', mode: this.mode, size: 0, reasons: ['BROKER_ACCOUNT_BINDING_OR_TYPE_UNVERIFIED'] };
     }
 
-    if (!candidate || !account) {
+    if (!candidate || !account || typeof account !== 'object' || Array.isArray(account)) {
       return {
         allowed: false,
         status: 'NO_TRADE',
@@ -213,8 +214,10 @@ export class RiskEngine {
       };
     }
 
-    const instrumentData =
-      instrument || marketData?.instrument || {};
+    const instrumentData = instrument || marketData?.instrument || {};
+    if (!instrumentData || typeof instrumentData !== 'object' || Array.isArray(instrumentData)) {
+      return { allowed: false, status: 'NO_TRADE', mode: this.mode, size: 0, sizing, reasons: ['INSTRUMENT_METADATA_INVALID'] };
+    }
 
     const sizing = this.sizer.calculate({
       virtualEquity: this.mode === 'PAPER' ? Number(account.equity) : undefined,
@@ -243,7 +246,7 @@ export class RiskEngine {
       const exposureAmount = Number(plan.exposureAmount ?? (Number(instrumentData.exposurePerLot) * sizing.size));
       const exposureCheck = this.exposure.evaluate({ positions, symbol: candidate.symbol, proposedExposure: exposureAmount, mode: this.mode });
       if (!exposureCheck.allowed) return { allowed: false, status: 'NO_TRADE', mode: this.mode, size: 0, sizing, exposure: exposureCheck, reasons: exposureCheck.reasons };
-    } else if (this.mode !== 'PAPER') {
+    } else {
       return { allowed: false, status: 'NO_TRADE', mode: this.mode, size: 0, sizing, reasons: ['EXPOSURE_POLICY_UNAVAILABLE'] };
     }
 
@@ -385,7 +388,7 @@ export class RiskEngine {
       stopCheck,
       limitCheck,
       drawdown: dd,
-      reasons
+      reasons: [...new Set(reasons)]
     };
   }
 }

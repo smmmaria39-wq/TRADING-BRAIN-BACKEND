@@ -5,12 +5,15 @@
 export class StopLossManager {
   constructor({ maximumStopDistanceByInstrument } = {}) {
     if (!maximumStopDistanceByInstrument || typeof maximumStopDistanceByInstrument !== 'object' || Array.isArray(maximumStopDistanceByInstrument)) throw new Error('Per-instrument maximum stop distances must be configured.');
-    this.maximumByInstrument = Object.freeze({ ...maximumStopDistanceByInstrument });
+    for (const [symbol, distance] of Object.entries(maximumStopDistanceByInstrument)) {
+      if (!symbol.trim() || !Number.isFinite(distance) || distance <= 0) throw new Error(`Maximum stop distance for ${symbol || 'unknown symbol'} must be a positive finite number.`);
+    }
+    this.maximumByInstrument = Object.freeze(Object.fromEntries(Object.entries(maximumStopDistanceByInstrument).map(([symbol, distance]) => [symbol.toUpperCase(), distance])));
   }
   validate({ symbol, direction, entryPrice, stopLoss, takeProfit, instrument = {}, orderType } = {}) {
     const entry = Number(entryPrice), stop = Number(stopLoss), target = takeProfit == null ? null : Number(takeProfit);
     const key = String(symbol || '').toUpperCase();
-    const maximum = Number(this.maximumByInstrument[key] ?? this.maximumByInstrument[symbol]);
+    const maximum = this.maximumByInstrument[key];
     const reasons = [];
     if (!Number.isFinite(maximum) || maximum <= 0) return { valid: false, reasons: ['MAXIMUM_STOP_DISTANCE_NOT_CONFIGURED'] };
     if (!['LONG', 'SHORT'].includes(direction) || ![entry, stop].every(Number.isFinite) || entry <= 0 || stop <= 0) return { valid: false, reasons: ['INVALID_STOP_LOSS_PARAMETERS'] };
@@ -39,7 +42,11 @@ export class StopLossManager {
       else if (direction === 'LONG' ? target <= entry : target >= entry) reasons.push('TAKE_PROFIT_ON_WRONG_SIDE');
       else if (tickSize && Math.abs(target / tickSize - Math.round(target / tickSize)) > 1e-7) reasons.push('TAKE_PROFIT_NOT_TICK_ALIGNED');
     }
-    if (orderType && Array.isArray(instrument.allowedOrderTypes) && !instrument.allowedOrderTypes.includes(orderType)) reasons.push('ORDER_TYPE_NOT_ALLOWED');
+    if (orderType && (!Array.isArray(instrument.allowedOrderTypes) || !instrument.allowedOrderTypes.includes(orderType))) reasons.push('ORDER_TYPE_NOT_ALLOWED');
+    if (instrument.minimumStopDistance !== undefined) {
+      const minimum = Number(instrument.minimumStopDistance);
+      if (!Number.isFinite(minimum) || minimum < 0 || distance < minimum) reasons.push('STOP_DISTANCE_BELOW_MINIMUM');
+    }
     return { valid: reasons.length === 0, symbol: key, direction, entryPrice: entry, stopLoss: stop, takeProfit: target, distance, maximumStopDistance: maximum, brokerConstraints: { tickSize, stopsLevel, freezeLevel, orderType }, reasons };
   }
 }

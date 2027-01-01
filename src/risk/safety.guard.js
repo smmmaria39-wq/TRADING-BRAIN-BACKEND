@@ -61,7 +61,14 @@ export class SafetyGuard {
         if (name === 'duplicate' ? result === true : result !== true) reasons.push(code);
       } catch { reasons.push(`${name.toUpperCase()}_CHECK_FAILED`); }
     }
-    return { allowed: reasons.length === 0, mode, readiness: reasons.length ? 'BLOCKED' : 'READY', reasons };
+    const uniqueReasons = [...new Set(reasons)];
+    const gates = {
+      connector: uniqueReasons.filter(code => code.includes('CONNECTOR') || code === 'HEARTBEAT_NOT_READY'),
+      account: uniqueReasons.filter(code => code.includes('ACCOUNT') || code.includes('BINDING')),
+      risk: uniqueReasons.filter(code => code.includes('RISK') || code.includes('LIMIT') || code.includes('SETTINGS')),
+      emergencyStop: uniqueReasons.filter(code => code.includes('EMERGENCY_STOP') || code === 'EMERGENCY_STOP')
+    };
+    return { allowed: uniqueReasons.length === 0, mode, readiness: uniqueReasons.length ? 'BLOCKED' : 'READY', gates, reasons: uniqueReasons };
   }
 
   async assertAllowed(context = {}) {

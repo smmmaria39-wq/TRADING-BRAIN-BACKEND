@@ -25,12 +25,14 @@ export class LotSizeManager {
     const availableEquity = mode === 'PAPER' ? Number(virtualEquity ?? equity) : Number(accountEquity ?? equity);
     const entry = Number(entryPrice), stop = Number(stopLoss), distance = Math.abs(entry - stop);
     if (![availableEquity, entry, stop].every(Number.isFinite) || availableEquity <= 0 || entry <= 0 || stop <= 0 || distance <= 0) return { allowed: false, size: 0, mode, reason: 'INVALID_SIZING_INPUT' };
+    if (!instrument || typeof instrument !== 'object' || Array.isArray(instrument)) return { allowed: false, size: 0, mode, reason: 'INSTRUMENT_METADATA_INVALID' };
     const tickSize = Number(instrument.tickSize), tickValue = Number(instrument.tickValuePerLot ?? instrument.tickValue), minimum = Number(instrument.minimumLot ?? instrument.volumeMin), maximum = Number(instrument.maximumLot ?? instrument.volumeMax), step = Number(instrument.lotStep ?? instrument.volumeStep);
     const profitCurrency = String(instrument.profitCurrency || '').trim();
     const conversionRate = instrument.accountCurrencyConversionRate == null ? null : Number(instrument.accountCurrencyConversionRate);
     if (!finitePositive(instrument.contractSize) || !finitePositive(tickSize) || !finitePositive(tickValue) || !finitePositive(minimum) || !finitePositive(maximum) || maximum < minimum || !finitePositive(step) || !accountCurrency || !profitCurrency || !finitePositive(conversionRate ?? (profitCurrency === accountCurrency ? 1 : NaN))) {
       return { allowed: false, size: 0, mode, reason: 'MISSING_OR_INVALID_BROKER_ECONOMICS', required: ['equity', 'tickSize', 'tickValuePerLot', 'contractSize', 'profitCurrency', 'accountCurrencyConversionRate', 'minimumLot', 'maximumLot', 'lotStep'] };
     }
+    if (Number.isFinite(instrument.volumeMin) && Number.isFinite(instrument.volumeMax) && Number.isFinite(instrument.volumeStep) && instrument.volumeMin > instrument.volumeMax) return { allowed: false, size: 0, mode, reason: 'INVALID_VOLUME_BOUNDS' };
     const conversion = conversionRate ?? 1;
     const lossPerLot = (distance / tickSize) * tickValue * conversion;
     if (!finitePositive(lossPerLot)) return { allowed: false, size: 0, mode, reason: 'INVALID_TICK_ECONOMICS' };
