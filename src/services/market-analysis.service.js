@@ -32,6 +32,7 @@ function analyzeSeries(symbol, timeframe, candles) {
       timeframe,
       availableCandles: rows.length,
       requiredCandles: minimum,
+      sourceTimestamp: rows.at(-1)?.closeTime || rows.at(-1)?.timestamp || null,
       evaluatedAt: new Date().toISOString(),
       mode: environment.defaultMode
     };
@@ -81,6 +82,7 @@ function analyzeSeries(symbol, timeframe, candles) {
       trendStrength: adx14?.adx ?? null
     },
     candlesAnalyzed: rows.length,
+    sourceTimestamp: latest.closeTime || latest.timestamp,
     evaluatedAt: new Date().toISOString()
   };
 }
@@ -186,8 +188,8 @@ export class MarketAnalysisService {
           M15: { direction: 'NONE', trend: m15Analysis.marketContext.trend, candleId: m15Analysis.candleId }
         },
         confidence: null,
-        reason: brainResult?.reason || 'BRAIN_PIPELINE_NOT_CONFIGURED_OR_NOT_READY',
-        rejectionReasons: [brainResult?.reason || 'BRAIN_PIPELINE_NOT_CONFIGURED_OR_NOT_READY'],
+        reason: brainResult?.reason || (this.brain ? 'BRAIN_DECISION_NOT_PRODUCED' : 'BRAIN_ENGINE_NOT_CONFIGURED'),
+        rejectionReasons: [brainResult?.reason || (this.brain ? 'BRAIN_DECISION_NOT_PRODUCED' : 'BRAIN_ENGINE_NOT_CONFIGURED')],
         configVersion: '1.0',
         executionMode: environment.defaultMode,
         createdAt: new Date().toISOString(),
