@@ -39,6 +39,26 @@ import { analysisRepository } from './src/database/analysis.repository.js';
 import { ConnectorService } from './src/services/connector.service.js';
 import { HeartbeatService } from './src/services/heartbeat.service.js';
 import { MarketAnalysisService } from './src/services/market-analysis.service.js';
+import { BrainEngine } from './src/brain/brain.engine.js';
+import { BrainState } from './src/brain/brain.state.js';
+import { StrategyManager } from './src/brain/strategy.manager.js';
+import { ConfidenceEngine } from './src/brain/confidence.engine.js';
+import { DecisionEngine } from './src/brain/decision.engine.js';
+import { DecisionCoordinator } from './src/brain/decision.coordinator.js';
+import { StrategyRegistry } from './src/strategies/strategy.registry.js';
+import { TrendStrategy } from './src/strategies/trend.strategy.js';
+import { BreakoutStrategy } from './src/strategies/breakout.strategy.js';
+import { PriceActionStrategy } from './src/strategies/price-action.strategy.js';
+import { ReversalStrategy } from './src/strategies/reversal.strategy.js';
+import { TimeframeManager } from './src/timeframes/timeframe.manager.js';
+import { M5Engine } from './src/timeframes/m5.engine.js';
+import { M15Engine } from './src/timeframes/m15.engine.js';
+import { PAPER_CONFIG, getModeReadiness } from './src/config/brain.config.js';
+import { calculateEMA } from './src/indicators/ema.js';
+import { calculateRSI } from './src/indicators/rsi.js';
+import { calculateMACD } from './src/indicators/macd.js';
+import { calculateATR } from './src/indicators/atr.js';
+import { calculateADX } from './src/indicators/adx.js';
 import { notificationService } from './src/services/notification.service.js';
 import AuthenticationService, {
   verifyDashboardPassword
@@ -416,10 +436,9 @@ function initializeServices() {
     decisionsRepository
   });
 
-  // The Brain pipeline is intentionally not auto-configured with guessed
-  // strategy scores, entry/SL/TP rules, tick economics or risk limits.
-  // MarketAnalysisService records NO_CANDIDATE until an explicitly configured
-  // BrainEngine is injected; the backend remains PAPER-only and fail-closed.
+  // The PAPER analysis pipeline is wired to stored M5/M15 candles and the
+  // existing strategy modules. No confidence scores, trade plans or risk
+  // approvals are fabricated; incomplete evidence remains NO_CANDIDATE.
 
   const connectorService = new ConnectorService({
     connectorRepository,
@@ -1019,6 +1038,64 @@ function initializeServices() {
     settingsService
   });
 
+  let brainEngine = null;
+  if (environment.defaultMode === 'PAPER') {
+    const timeframeManager = new TimeframeManager({
+      minimumCandles: { M5: 60, M15: 60 },
+      maxCompletedBarsOld: PAPER_CONFIG.freshness.maxCompletedBarsOld,
+      marketDataRepository
+    });
+
+    const analyseFeatures = async ({ timeframe, candles, latestCandle }) => {
+      const closes = candles.map(item => Number(item.close));
+      const ema20 = calculateEMA(closes, 20);
+      const ema50 = calculateEMA(closes, 50);
+      const rsi14 = calculateRSI(closes, 14, 'WILDER');
+      const macd = calculateMACD(closes, 12, 26, 9);
+      const atr14 = calculateATR(candles, 14);
+      const adx14 = calculateADX(candles, 14);
+      if (![ema20, ema50, rsi14, macd.histogram, atr14, adx14?.adx].every(Number.isFinite)) {
+        return { status: 'NO_CANDIDATE', reason: 'INDICATOR_HISTORY_INCOMPLETE', timeframe };
+      }
+      const close = Number(latestCandle.close);
+      const trendDirection = ema20 > ema50 && close > ema20 ? 'UPTREND' : ema20 < ema50 && close < ema20 ? 'DOWNTREND' : 'RANGE';
+      const momentumDirection = macd.histogram > 0 && rsi14 > 50 ? 'POSITIVE' : macd.histogram < 0 && rsi14 < 50 ? 'NEGATIVE' : 'NEUTRAL';
+      return {
+        status: 'READY', timeframe,
+        trend: { direction: trendDirection, strength: adx14.adx, fastAverage: ema20, slowAverage: ema50 },
+        momentum: { direction: momentumDirection, rsi14, macdHistogram: macd.histogram },
+        indicators: { ema20, ema50, rsi14, macd, atr14, adx14 },
+        priceAction: { candleDirection: close > Number(latestCandle.open) ? 'BULLISH' : close < Number(latestCandle.open) ? 'BEARISH' : 'NEUTRAL' },
+        sourceCandleId: latestCandle.candleId || latestCandle.id || null,
+        sourceTimestamp: latestCandle.closeTime || latestCandle.timestamp,
+        evaluatedAt: new Date().toISOString()
+      };
+    };
+
+    const registry = new StrategyRegistry()
+      .register('TREND', new TrendStrategy())
+      .register('BREAKOUT', new BreakoutStrategy())
+      .register('PRICE_ACTION', new PriceActionStrategy())
+      .register('REVERSAL', new ReversalStrategy());
+    const strategyManager = new StrategyManager({ registry, mode: 'PAPER' });
+    const confidenceEngine = new ConfidenceEngine({ weights: PAPER_CONFIG.confidence.weights, requiredComponents: Object.keys(PAPER_CONFIG.confidence.weights), mode: 'PAPER' });
+    const decisionEngine = new DecisionEngine({ confidenceEngine, decisionConfig: { thresholds: PAPER_CONFIG.confidence.thresholds, configVersion: PAPER_CONFIG.version }, mode: 'PAPER' });
+    const decisionCoordinator = new DecisionCoordinator({ decisionsRepository, configVersion: PAPER_CONFIG.version, minimumRewardRisk: PAPER_CONFIG.risk.minimumRewardRisk, mode: 'PAPER' });
+    brainEngine = new BrainEngine({
+      state: new BrainState(), timeframeManager,
+      m5Engine: new M5Engine({ analyser: args => analyseFeatures({ ...args, timeframe: 'M5' }), timeframeManager }),
+      m15Engine: new M15Engine({ analyser: args => analyseFeatures({ ...args, timeframe: 'M15' }), timeframeManager }),
+      strategyManager, decisionEngine, decisionCoordinator,
+      // Until PAPER risk dependencies are fully assembled, any proposal is denied.
+      riskEngine: { evaluate: async () => ({ allowed: false, reasons: ['PAPER_RISK_APPROVAL_NOT_WIRED'] }) },
+      settingsProvider: settingsService, healthMonitor,
+      positionsProvider: () => tradesRepository.listPositions({ limit: 500 }),
+      controlsProvider: () => databaseService.get(DB_PATHS.controls),
+      mode: 'PAPER', modeReadinessProvider: getModeReadiness
+    });
+    analysisService.brain = brainEngine;
+  }
+
   const botController = new BotController({
     readinessCheck: async () => {
       const result = await healthMonitor.checkReadiness();
@@ -1041,6 +1118,7 @@ function initializeServices() {
     settings: settingsService,
 
     healthMonitor,
+    brain: brainEngine,
     botController
   });
 }
