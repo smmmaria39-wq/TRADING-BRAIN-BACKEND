@@ -1,33 +1,6 @@
-// ===============================================
-// File: src/execution/execution.acknowledgement.js
-// Purpose: Validate connector preflight/acknowledgement and broker result messages.
-// ===============================================
-const ACK_TYPES = Object.freeze(['DATA_ACKNOWLEDGEMENT', 'HEALTH_ACKNOWLEDGEMENT', 'PREFLIGHT_ACKNOWLEDGEMENT', 'EXECUTION_RESULT']);
-const FORBIDDEN_KEYS = new Set(['password', 'privateKey', 'accessToken', 'authorization', 'connectorSecret']);
-function containsSecretKey(value) { if (!value || typeof value !== 'object') return false; for (const [key, child] of Object.entries(value)) { const normalized = key.replace(/[-_]/g, '').toLowerCase(); if (['password', 'privatekey', 'accesstoken', 'authorization', 'connectorsecret', 'secretkey'].includes(normalized)) return true; if (containsSecretKey(child)) return true; } return false; }
-export class ExecutionAcknowledgement {
-  constructor({ tracker, connectorService, mode = 'PAPER' } = {}) { if (!tracker?.transition) throw new TypeError('Acknowledgement processor requires tracker.'); this.tracker = tracker; this.connectorService = connectorService; this.mode = mode; }
-  async process(message, authenticatedConnectorId = null) {
-    if (!message || !ACK_TYPES.includes(message.type)) throw new Error('Unsupported acknowledgement type.');
-    if (authenticatedConnectorId && message.connectorId !== authenticatedConnectorId) throw new Error('Acknowledgement connector identity mismatch.');
-    if (containsSecretKey(message)) throw new Error('Credentials and secrets must not be included in acknowledgement payloads.');
-    if (message.fill || message.executionPrice || message.positionTicket) {
-      if (message.type !== 'EXECUTION_RESULT') throw new Error('Broker fill information is only accepted through EXECUTION_RESULT.');
-    }
-    if (message.type === 'HEALTH_ACKNOWLEDGEMENT' && this.connectorService?.recordHealth) await this.connectorService.recordHealth(message.connectorId, message.payload || {});
-    if (message.type === 'PREFLIGHT_ACKNOWLEDGEMENT') {
-      const next = message.accepted === true ? 'SUBMITTED' : 'REJECTED';
-      return this.tracker.transition(message.connectorId, message.commandId, next, { acknowledgement: { type: message.type, accepted: message.accepted === true, reason: String(message.reason || '').slice(0, 500), receivedAt: new Date().toISOString() }, reason: 'CONNECTOR_PREFLIGHT' });
-    }
-    if (message.type === 'EXECUTION_RESULT') {
-      const statusMap = { ACCEPTED: 'ACCEPTED', FILLED: 'FILLED', REJECTED: 'REJECTED', UNKNOWN: 'UNKNOWN' };
-      const nextState = statusMap[String(message.resultStatus || '').toUpperCase()];
-      if (!nextState) throw new Error('Execution result status is invalid.');
-      if (message.mode !== this.mode) throw new Error('Execution result mode mismatch.');
-      if (!message.accountId || !message.brokerResult || typeof message.brokerResult !== 'object') throw new Error('Account-bound broker result is required.');
-      return this.tracker.transition(message.connectorId, message.commandId, nextState, { acknowledgement: { type: message.type, receivedAt: new Date().toISOString() }, brokerResult: message.brokerResult, accountId: message.accountId, reason: 'BROKER_RESULT_RECEIVED' });
-    }
-    return this.tracker.transition(message.connectorId, message.commandId, 'ACKNOWLEDGED', { acknowledgedAt: new Date().toISOString(), acknowledgementType: message.type, acknowledgementPayload: message.payload || {} });
-  }
-}
+// Validates connector acknowledgements without accepting broker execution payloads.
+const SECRET=/(password|private.?key|access.?token|authorization|connector.?secret)/i;const BROKER=/(broker|ticket|order.?id|fill.?price|execution.?price)/i;
+function inspect(value){if(!value||typeof value!=='object')return false;for(const [k,v] of Object.entries(value)){if(SECRET.test(k)||inspect(v))return true;}return false;}
+export class ExecutionAcknowledgement{constructor({tracker,connectorService,mode='PAPER'}={}){if(!tracker?.transition)throw new TypeError('Acknowledgement processor requires tracker.');this.tracker=tracker;this.connectorService=connectorService;this.mode=mode;}
+ async process(message,authenticatedConnectorId){if(!message||typeof message!=='object'||Array.isArray(message))throw new Error('Acknowledgement must be an object.');if(authenticatedConnectorId&&message.connectorId!==authenticatedConnectorId)throw new Error('Connector identity mismatch.');if(inspect(message))throw new Error('Secrets are prohibited in acknowledgement payloads.');if(message.brokerResult!==undefined||message.brokerTicket!==undefined||message.brokerOrderId!==undefined)throw new Error('Broker execution fields are prohibited in the PAPER connector protocol.');if(message.mode&&message.mode!==this.mode)throw new Error('Mode mismatch.');if(message.type==='PREFLIGHT_ACKNOWLEDGEMENT'){if(typeof message.accepted!=='boolean')throw new Error('accepted must be boolean.');return this.tracker.transition(message.connectorId,message.commandId,message.accepted?'ACKNOWLEDGED':'REJECTED',{acknowledgement:{type:message.type,accepted:message.accepted,reason:String(message.reason||'').slice(0,500),receivedAt:new Date().toISOString()},reason:'CONNECTOR_PREFLIGHT'});}if(message.type==='EXECUTION_RESULT'){if(this.mode!=='PAPER')throw new Error('Broker execution results are outside this connector workflow.');if(message.resultStatus!=='FILLED'&&message.resultStatus!=='REJECTED')throw new Error('PAPER result must be FILLED or REJECTED.');if(message.result&&Object.keys(message.result).some(k=>BROKER.test(k)))throw new Error('Broker result fields are prohibited in PAPER mode.');return this.tracker.transition(message.connectorId,message.commandId,message.resultStatus,{result:{...(message.result||{}),recordedAt:new Date().toISOString()},reason:'PAPER_SIMULATION_RESULT'});}if(message.type==='HEALTH_ACKNOWLEDGEMENT'&&this.connectorService?.recordHealth)await this.connectorService.recordHealth(message.connectorId,message.payload||{});return {accepted:true,type:message.type||'ACKNOWLEDGEMENT'};}}
 export default ExecutionAcknowledgement;

@@ -1,37 +1,6 @@
-// ===============================================
-// File: src/execution/execution.reconciliation.js
-// Purpose: Reconcile command outcomes without blindly retrying UNKNOWN submits.
-// ===============================================
-export class ExecutionReconciliation {
-  constructor({ eventRepository, connectorRepository, commandRepository = eventRepository, brokerStateProvider = null } = {}) {
-    if (!eventRepository?.listPendingEvents && !commandRepository?.listCommands) throw new TypeError('Reconciliation requires a durable command/event repository.');
-    if (!connectorRepository?.getConnector) throw new TypeError('Reconciliation requires connectorRepository.getConnector.');
-    this.events = eventRepository; this.commands = commandRepository; this.connectors = connectorRepository; this.brokerStateProvider = brokerStateProvider;
-  }
-  async reconcileConnector(connectorId, { now = Date.now(), accountId = null, mode = null } = {}) {
-    const connector = await this.connectors.getConnector(connectorId);
-    if (!connector || connector.disabled === true) return { consistent: false, connectorId, reason: connector ? 'CONNECTOR_DISABLED' : 'CONNECTOR_NOT_FOUND', checks: [] };
-    if (accountId && connector.accountId !== accountId) return { consistent: false, connectorId, reason: 'ACCOUNT_BINDING_MISMATCH', checks: [] };
-    if (mode && connector.mode !== mode) return { consistent: false, connectorId, reason: 'MODE_MISMATCH', checks: [] };
-    let pending = [];
-    if (this.commands?.listCommands) pending = await this.commands.listCommands(connectorId);
-    else if (this.events?.listPendingEvents) pending = await this.events.listPendingEvents(connectorId);
-    const checks = [];
-    for (const item of pending || []) {
-      if (item.commandType && item.status === 'UNKNOWN') {
-        if (typeof this.brokerStateProvider !== 'function') {
-          checks.push({ commandId: item.commandId, consistent: false, reason: 'UNKNOWN_REQUIRES_BROKER_RECONCILIATION', retryAllowed: false });
-          continue;
-        }
-        const brokerState = await this.brokerStateProvider({ connectorId, accountId: item.accountId, mode: item.mode, command: item });
-        const matches = brokerState?.reconciled === true && brokerState.commandId === item.commandId && brokerState.accountId === item.accountId;
-        checks.push({ commandId: item.commandId, consistent: matches, reason: matches ? 'BROKER_STATE_RECONCILED' : 'BROKER_STATE_UNRESOLVED', retryAllowed: false, brokerState: matches ? brokerState : undefined });
-        continue;
-      }
-      const expired = Number.isFinite(Date.parse(item.expiresAt)) && Date.parse(item.expiresAt) <= now;
-      checks.push({ commandId: item.commandId, consistent: !expired && ['ACKNOWLEDGED', 'RECONCILED', 'FILLED'].includes(item.status), reason: expired ? 'COMMAND_EXPIRED' : 'AWAITING_OR_REQUIRES_RECONCILIATION', retryAllowed: false });
-    }
-    return { consistent: checks.every(check => check.consistent), connectorId, checkedAt: new Date(now).toISOString(), connectorVersion: connector.version ?? null, accountId: connector.accountId ?? null, mode: connector.mode ?? null, pendingCount: checks.length, checks };
-  }
-}
+// Reconcile PAPER command outcomes with the isolated virtual ledger.
+export class ExecutionReconciliation{constructor({eventRepository,connectorRepository,commandRepository=eventRepository,tradesRepository=null,heartbeatMonitor=null}={}){if(!commandRepository?.listCommands)throw new TypeError('A command repository with listCommands is required.');if(!connectorRepository?.getConnector)throw new TypeError('connectorRepository.getConnector is required.');this.events=eventRepository;this.commands=commandRepository;this.connectors=connectorRepository;this.trades=tradesRepository;this.heartbeat=heartbeatMonitor;}
+ async reconcileConnector(connectorId,{now=Date.now(),accountId='virtual',mode='PAPER'}={}){const c=await this.connectors.getConnector(connectorId);if(!c||c.disabled)return {consistent:false,connectorId,reason:c?'CONNECTOR_DISABLED':'CONNECTOR_NOT_FOUND',checks:[]};if(mode!=='PAPER'||c.mode!=='PAPER'||accountId!=='virtual')return {consistent:false,connectorId,reason:'PAPER_BINDING_REQUIRED',checks:[]};const hb=this.heartbeat?await this.heartbeat.inspect(connectorId,now):null;const commands=await this.commands.listCommands(connectorId);const checks=[];for(const item of commands){if(!item?.simulationOnly)continue;let reason=null;if(item.mode!=='PAPER'||item.accountId!=='virtual'||item.executionTarget!=='VIRTUAL')reason='SIMULATION_BINDING_MISMATCH';else if(Date.parse(item.expiresAt)<=now&&['READY','CLAIMED','ACKNOWLEDGED'].includes(item.status))reason='EXPIRED_UNRESOLVED_COMMAND';else if(item.status==='UNKNOWN')reason='UNKNOWN_SIMULATION_RESULT';else if(item.status==='FILLED'&&!item.result)reason='FILLED_WITHOUT_RESULT';else if(item.status==='REJECTED'&&!item.acknowledgement&&!item.result)reason='REJECTED_WITHOUT_REASON';else if(['READY','CLAIMED','ACKNOWLEDGED'].includes(item.status))reason='AWAITING_CONNECTOR_RESULT';checks.push({commandId:item.commandId,status:item.status,consistent:!reason,reason,retryAllowed:false});}
+ const ledger=this.trades?.reconcileVirtualLedger?await this.trades.reconcileVirtualLedger():null;if(ledger?.consistent===false)checks.push({commandId:null,consistent:false,reason:'VIRTUAL_LEDGER_INCONSISTENT',ledgerErrors:ledger.errors});if(hb&&!hb.ready)checks.push({commandId:null,consistent:false,reason:'CONNECTOR_NOT_FRESH',heartbeatReasons:hb.reasons});return {consistent:checks.every(x=>x.consistent),mode:'PAPER',connectorId,checkedAt:new Date(now).toISOString(),connectorVersion:c.version||null,heartbeat:hb,pendingCount:checks.filter(x=>x.commandId).length,ledger,checks};}
+ async reconcileSimulationLedger({mode='PAPER',now=Date.now()}={}){if(mode!=='PAPER')throw new Error('Only PAPER ledger reconciliation is supported.');const connectors=await this.connectors.listConnectors();const results=[];for(const c of connectors.filter(x=>x.mode==='PAPER'&&!x.disabled)){results.push(await this.reconcileConnector(c.connectorId,{now,accountId:'virtual',mode:'PAPER'}));}const ledger=this.trades?.reconcileVirtualLedger?await this.trades.reconcileVirtualLedger():null;return {mode:'PAPER',consistent:results.every(x=>x.consistent)&&ledger?.consistent!==false,checkedAt:new Date(now).toISOString(),connectorCount:results.length,ledger,connectors:results};}}
 export default ExecutionReconciliation;
