@@ -17,7 +17,9 @@ export const analysisRepository = Object.freeze({
       symbol: String(symbol).toUpperCase(),
       timeframe: String(timeframe).toUpperCase(),
       candleId: String(candleId),
-      mode: 'PAPER',
+      mode: String(analysis.mode || 'PAPER').toUpperCase(),
+      sourceTimestamp: analysis.sourceTimestamp || analysis.closeTime || analysis.timestamp || null,
+      evaluatedAt: analysis.evaluatedAt || new Date().toISOString(),
       updatedAt: new Date().toISOString()
     };
 
@@ -48,7 +50,7 @@ export const analysisRepository = Object.freeze({
 
     return Object.values(value || {})
       .filter(item => item && typeof item === 'object')
-      .sort((a, b) => Date.parse(a.evaluatedAt || 0) - Date.parse(b.evaluatedAt || 0))
+      .sort((a, b) => Date.parse(a.evaluatedAt || a.updatedAt || 0) - Date.parse(b.evaluatedAt || b.updatedAt || 0))
       .slice(-limit);
   },
 
