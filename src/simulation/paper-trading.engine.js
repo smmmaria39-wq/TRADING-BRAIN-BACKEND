@@ -6,6 +6,28 @@ export class PaperTradingEngine {
   constructor({mode='PAPER',safetyGuard,riskEngine,execution,positionManager,virtualAccount}={}) {
     if(mode!=='PAPER')throw new Error('PaperTradingEngine refuses non-PAPER mode.');for(const [k,v] of Object.entries({safetyGuard,riskEngine,execution,positionManager,virtualAccount}))if(!v)throw new TypeError(`${k} is required.`);this.guard=safetyGuard;this.risk=riskEngine;this.execution=execution;this.positions=positionManager;this.account=virtualAccount;
   }
+  async runHistoricalBacktest({ candles, initialEquity, evaluate } = {}) {
+    if (!Number.isFinite(initialEquity) || initialEquity <= 0) throw new Error('A positive initial virtual equity is required.');
+    if (!Array.isArray(candles) || candles.length === 0 || typeof evaluate !== 'function') throw new Error('Chronological candles and an evaluator are required.');
+    let previous = -Infinity;
+    for (const candle of candles) {
+      const timestamp = typeof candle?.timestamp === 'number' ? candle.timestamp : Date.parse(candle?.timestamp);
+      const values = ['open','high','low','close'].map(k => Number(candle?.[k]));
+      if (!Number.isFinite(timestamp) || timestamp <= previous) throw new Error('Historical candles must be strictly chronological.');
+      previous = timestamp;
+      const [open,high,low,close] = values;
+      if (!values.every(Number.isFinite) || [open,high,low,close].some(v => v <= 0) || high < Math.max(open,close,low) || low > Math.min(open,close,high)) throw new Error('Invalid historical candle OHLC geometry.');
+    }
+    const history = [], decisions = [], equityCurve = [{ timestamp: candles[0].timestamp, equity: initialEquity }];
+    for (const candle of candles) {
+      history.push(structuredClone(candle));
+      const decision = await evaluate({ history: history.map(item => structuredClone(item)), candle: structuredClone(candle), mode: 'PAPER' });
+      decisions.push(decision ?? null);
+      const snapshot = this.account?.snapshot?.();
+      if (snapshot && Number.isFinite(snapshot.equity)) equityCurve.push({ timestamp: candle.timestamp, equity: snapshot.equity });
+    }
+    return { mode: 'PAPER', simulated: true, decisions, report: { metadata: { candleCount: candles.length, initialEquity, endingEquity: equityCurve.at(-1)?.equity ?? initialEquity }, equityCurve } };
+  }
   async processCandidate(candidate,context={}) {
     if(candidate?.status==='CANDIDATE')return {accepted:false,status:'NO_TRADE',reason:'CANDIDATE_IS_NOT_AN_EXECUTION_COMMAND',mode:'PAPER'};
     if(!candidate||candidate.status!=='APPROVED'||candidate.mode!=='PAPER'||candidate.executionMode!=='PAPER')return {accepted:false,status:'NO_TRADE',reason:'EXPLICIT_PAPER_APPROVAL_REQUIRED',mode:'PAPER'};

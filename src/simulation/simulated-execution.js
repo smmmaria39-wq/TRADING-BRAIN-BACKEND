@@ -3,8 +3,8 @@
 // Purpose: PAPER-only bid/ask fills with explicit spread, slippage and costs.
 // ===============================================
 export class SimulatedExecution {
-  constructor({ spreadModel, slippageModel, commissionModel, swapModel, maxSpread = Infinity, maxSlippage = Infinity } = {}) {
-    if (typeof spreadModel!=='function'||typeof slippageModel!=='function'||typeof commissionModel!=='function'||typeof swapModel!=='function') throw new Error('Spread, slippage, commission and swap models must all be explicitly configured.');
+  constructor({ spreadModel, slippageModel, commissionModel = () => 0, swapModel = () => 0, maxSpread = Infinity, maxSlippage = Infinity } = {}) {
+    if (typeof spreadModel!=='function'||typeof slippageModel!=='function') throw new Error('Explicit spreadModel and slippageModel are required. Commission and swap default to zero unless configured.');
     if (maxSpread<0||maxSlippage<0) throw new Error('Execution caps must be non-negative.');
     this.spreadModel=spreadModel;this.slippageModel=slippageModel;this.commissionModel=commissionModel;this.swapModel=swapModel;this.maxSpread=maxSpread;this.maxSlippage=maxSlippage;
   }
