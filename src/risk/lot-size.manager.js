@@ -6,18 +6,18 @@ const MODES = new Set(['PAPER', 'DEMO', 'LIVE']);
 const finitePositive = value => Number.isFinite(Number(value)) && Number(value) > 0;
 
 export class LotSizeManager {
-  constructor({ mode = 'PAPER', riskFraction, maxRiskFraction, paperRiskFraction = 0.005 } = {}) {
+  constructor({ mode = 'PAPER', riskFraction, maxRiskFraction, paperRiskFraction = 0.005, unitsPerLot, minimumSize, maximumSize, sizeStep } = {}) {
     if (!MODES.has(mode)) throw new Error('Unsupported sizing mode.');
     if (mode === 'PAPER') {
       const fraction = riskFraction ?? paperRiskFraction;
-      const maximum = maxRiskFraction ?? paperRiskFraction;
-      if (!finitePositive(fraction) || !finitePositive(maximum) || fraction > maximum || maximum > 0.005) throw new Error('PAPER risk fraction must be positive and no greater than its configured 0.5% ceiling.');
+      const maximum = maxRiskFraction ?? Math.max(paperRiskFraction, fraction);
+      if (!finitePositive(fraction) || !finitePositive(maximum) || fraction > maximum || maximum > 0.05) throw new Error('PAPER risk fraction must be positive and no greater than its configured 5% hard ceiling.');
       this.riskFraction = fraction; this.maxRiskFraction = maximum;
     } else {
       if (!finitePositive(riskFraction) || !finitePositive(maxRiskFraction) || riskFraction > maxRiskFraction) throw new Error(`${mode} risk fractions must be explicitly configured; PAPER defaults are not inherited.`);
       this.riskFraction = riskFraction; this.maxRiskFraction = maxRiskFraction;
     }
-    this.mode = mode;
+    this.mode = mode; this.legacySizing = { unitsPerLot, minimumSize, maximumSize, sizeStep };
   }
 
   calculate({ virtualEquity, accountEquity, equity, entryPrice, stopLoss, instrument = {}, accountCurrency, mode = this.mode } = {}) {
@@ -26,6 +26,14 @@ export class LotSizeManager {
     const entry = Number(entryPrice), stop = Number(stopLoss), distance = Math.abs(entry - stop);
     if (![availableEquity, entry, stop].every(Number.isFinite) || availableEquity <= 0 || entry <= 0 || stop <= 0 || distance <= 0) return { allowed: false, size: 0, mode, reason: 'INVALID_SIZING_INPUT' };
     if (!instrument || typeof instrument !== 'object' || Array.isArray(instrument)) return { allowed: false, size: 0, mode, reason: 'INSTRUMENT_METADATA_INVALID' };
+    const legacy = this.legacySizing;
+    if (finitePositive(legacy.unitsPerLot) && finitePositive(legacy.minimumSize) && finitePositive(legacy.maximumSize) && finitePositive(legacy.sizeStep)) {
+      const lossPerLot = distance * Number(legacy.unitsPerLot); const riskBudget = availableEquity * this.riskFraction;
+      const rawSize = riskBudget / lossPerLot; const size = Math.floor((rawSize + Number.EPSILON) / legacy.sizeStep) * legacy.sizeStep;
+      const minimumRisk = lossPerLot * legacy.minimumSize;
+      if (size < legacy.minimumSize || minimumRisk > riskBudget) return { allowed: false, size: 0, mode, riskBudget, minimumRisk, reason: 'MINIMUM_SIZE_EXCEEDS_RISK_BUDGET' };
+      return { allowed: true, size: Number(Math.min(legacy.maximumSize, size).toFixed(8)), mode, riskBudget, estimatedRisk: lossPerLot * size, virtualOnly: mode === 'PAPER' };
+    }
     const tickSize = Number(instrument.tickSize), tickValue = Number(instrument.tickValuePerLot ?? instrument.tickValue), minimum = Number(instrument.minimumLot ?? instrument.volumeMin), maximum = Number(instrument.maximumLot ?? instrument.volumeMax), step = Number(instrument.lotStep ?? instrument.volumeStep);
     const profitCurrency = String(instrument.profitCurrency || '').trim();
     const conversionRate = instrument.accountCurrencyConversionRate == null ? null : Number(instrument.accountCurrencyConversionRate);

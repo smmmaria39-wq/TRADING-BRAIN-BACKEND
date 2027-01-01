@@ -3,7 +3,8 @@
 // Purpose: Validate protective levels against broker tick/stop/freeze rules.
 // ===============================================
 export class StopLossManager {
-  constructor({ maximumStopDistanceByInstrument } = {}) {
+  constructor({ maximumStopDistanceByInstrument, maximumStopDistance } = {}) {
+    maximumStopDistanceByInstrument ??= Number.isFinite(maximumStopDistance) && maximumStopDistance > 0 ? { '*': maximumStopDistance } : null;
     if (!maximumStopDistanceByInstrument || typeof maximumStopDistanceByInstrument !== 'object' || Array.isArray(maximumStopDistanceByInstrument)) throw new Error('Per-instrument maximum stop distances must be configured.');
     for (const [symbol, distance] of Object.entries(maximumStopDistanceByInstrument)) {
       if (!symbol.trim() || !Number.isFinite(distance) || distance <= 0) throw new Error(`Maximum stop distance for ${symbol || 'unknown symbol'} must be a positive finite number.`);
@@ -13,7 +14,7 @@ export class StopLossManager {
   validate({ symbol, direction, entryPrice, stopLoss, takeProfit, instrument = {}, orderType } = {}) {
     const entry = Number(entryPrice), stop = Number(stopLoss), target = takeProfit == null ? null : Number(takeProfit);
     const key = String(symbol || '').toUpperCase();
-    const maximum = this.maximumByInstrument[key];
+    const maximum = this.maximumByInstrument[key] ?? this.maximumByInstrument['*'];
     const reasons = [];
     if (!Number.isFinite(maximum) || maximum <= 0) return { valid: false, reasons: ['MAXIMUM_STOP_DISTANCE_NOT_CONFIGURED'] };
     if (!['LONG', 'SHORT'].includes(direction) || ![entry, stop].every(Number.isFinite) || entry <= 0 || stop <= 0) return { valid: false, reasons: ['INVALID_STOP_LOSS_PARAMETERS'] };

@@ -18,7 +18,7 @@ export class DrawdownManager {
   }
   evaluate({ accountId, peakEquity, currentEquity, dailyStartingEquity, dailyRealizedPnl, dailyUnrealizedPnl, mode = this.mode } = {}) {
     if (mode !== this.mode) throw new Error('Drawdown mode mismatch.');
-    const current = Number(currentEquity), start = Number(dailyStartingEquity), realized = Number(dailyRealizedPnl), unrealized = Number(dailyUnrealizedPnl);
+    const current = Number(currentEquity), start = dailyStartingEquity == null ? Number(peakEquity) : Number(dailyStartingEquity), realized = dailyRealizedPnl == null ? 0 : Number(dailyRealizedPnl), unrealized = dailyUnrealizedPnl == null ? 0 : Number(dailyUnrealizedPnl);
     if (![current, start, realized, unrealized].every(Number.isFinite) || current <= 0 || start <= 0) throw new Error('Complete positive equity and finite daily P&L data are required.');
     const trackedPeak = accountId ? this.updateHighWaterMark(accountId, current) : null;
     const suppliedPeak = peakEquity == null ? null : Number(peakEquity);

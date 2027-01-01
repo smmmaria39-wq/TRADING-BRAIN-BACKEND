@@ -16,9 +16,11 @@ export class RiskEngine {
     maxAggregateRisk,
     maxInstrumentRisk,
     maxTotalMargin,
-    maxInstrumentMargin
+    maxInstrumentMargin,
+    dataQualityCheck
   } = {}) {
     if (!['PAPER', 'DEMO', 'LIVE'].includes(mode)) throw new Error('Unsupported RiskEngine mode.');
+    if (mode !== 'PAPER') throw new Error('RiskEngine supports PAPER mode only in this simulation build.');
     if (mode === 'PAPER') { maxAggregateRisk ??= 0.015; maxInstrumentRisk ??= 0.005; maxTotalMargin ??= 0.20; maxInstrumentMargin ??= 0.10; }
     if (![maxAggregateRisk, maxInstrumentRisk, maxTotalMargin, maxInstrumentMargin].every(value => Number.isFinite(value) && value > 0 && value < 1)) throw new Error(`${mode} risk and margin caps must be explicitly configured as positive fractions below 1; PAPER caps are not inherited.`);
     this.mode = mode;
@@ -59,6 +61,7 @@ export class RiskEngine {
     this.limits = positionLimits;
     this.stops = stopLossManager;
     this.exposure = exposureManager;
+    this.dataQualityCheck = typeof dataQualityCheck === 'function' ? dataQualityCheck : null;
 
     this.caps = {
       maxAggregateRisk,
@@ -78,6 +81,7 @@ export class RiskEngine {
     instrument
   } = {}) {
     const reasons = [];
+    if (this.dataQualityCheck) { try { if (!(await this.dataQualityCheck(marketData, candidate))) reasons.push('DATA_QUALITY_FAILED'); } catch { reasons.push('DATA_QUALITY_FAILED'); } }
     if (!Array.isArray(positions) || !Array.isArray(activeCandidates)) return { allowed: false, status: 'NO_TRADE', mode: this.mode, size: 0, reasons: ['INVALID_POSITION_COLLECTION'] };
     if (candidate && (typeof candidate.symbol !== 'string' || !candidate.symbol.trim())) return { allowed: false, status: 'NO_TRADE', mode: this.mode, size: 0, reasons: ['CANDIDATE_SYMBOL_MISSING'] };
     if (account && this.mode !== 'PAPER' && (account.verified !== true || !account.accountId || !account.connectorId || account.mode !== this.mode || account.accountType !== (this.mode === 'LIVE' ? 'REAL' : 'DEMO'))) {
