@@ -27,13 +27,8 @@ const BASE_REQUIRED_CHECKS = Object.freeze([
   'configuredMode'
 ]);
 
-const BROKER_REQUIRED_CHECKS = Object.freeze([
-  'connector',
-  'account',
-  'risk',
-  'emergencyStop',
-  'executionPermission'
-]);
+const CORE_READINESS_CHECKS = Object.freeze(['connector', 'account', 'risk', 'emergencyStop']);
+const BROKER_REQUIRED_CHECKS = Object.freeze([...CORE_READINESS_CHECKS, 'executionPermission']);
 
 function normalizeMode(mode) {
   const normalized = String(mode || 'PAPER').toUpperCase();
@@ -140,7 +135,7 @@ export class HealthMonitor {
 
     const requiredChecks = brokerMode
       ? [...BASE_REQUIRED_CHECKS, ...BROKER_REQUIRED_CHECKS]
-      : [...BASE_REQUIRED_CHECKS];
+      : [...BASE_REQUIRED_CHECKS, ...CORE_READINESS_CHECKS];
 
     const missingChecks = requiredChecks.filter(
       name => !Object.hasOwn(results, name)
@@ -155,15 +150,12 @@ export class HealthMonitor {
       missingChecks.length === 0 &&
       failedChecks.length === 0;
 
-    const brokerChecksPassed = brokerMode
-      ? BROKER_REQUIRED_CHECKS.every(
-          name => results[name]?.ok === true
-        )
-      : false;
+    const coreGates = Object.fromEntries(CORE_READINESS_CHECKS.map(name => [name, { ok: results[name]?.ok === true, blocker: results[name]?.ok === true ? null : `${name.toUpperCase()}_NOT_READY`, details: results[name]?.details ?? null }]));
+    const coreGatesPassed = CORE_READINESS_CHECKS.every(name => coreGates[name].ok);
+    const brokerChecksPassed = brokerMode ? BROKER_REQUIRED_CHECKS.every(name => results[name]?.ok === true) : false;
 
     const ready =
-      allChecksPassed &&
-      (!brokerMode || brokerChecksPassed);
+      allChecksPassed && coreGatesPassed && (!brokerMode || brokerChecksPassed);
 
     const reasons = [];
 
@@ -202,6 +194,11 @@ export class HealthMonitor {
       connectorReady: results.connector?.ok === true,
       accountReady: results.account?.ok === true,
       riskReady: results.risk?.ok === true,
+      readinessGates: coreGates,
+      connectorBlockers: coreGates.connector.ok ? [] : ['CONNECTOR_NOT_READY'],
+      accountBlockers: coreGates.account.ok ? [] : ['ACCOUNT_NOT_READY'],
+      riskBlockers: coreGates.risk.ok ? [] : ['RISK_NOT_READY'],
+      emergencyStopBlockers: coreGates.emergencyStop.ok ? [] : ['EMERGENCYSTOP_NOT_READY'],
 
       emergencyStopClear:
         results.emergencyStop?.ok === true,
