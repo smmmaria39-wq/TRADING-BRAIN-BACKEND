@@ -8,8 +8,7 @@ const VALID_STATES = ['STOPPED', 'STARTING', 'RUNNING', 'PAUSED', 'DEGRADED', 'B
 export class BrainState {
  constructor() {
   this.status = 'STOPPED';
-  this.mode = null;
-  this.readiness = { ready: false, reason: 'NOT_STARTED' };
+  this.readiness = { ready: false, reason: 'STOPPED', blockers: ['STOPPED'] };
   this.enabled = false;
   this.paused = false;
   
@@ -33,8 +32,10 @@ export class BrainState {
  }
 
  setReadiness(readiness = {}) {
-  this.readiness = { ready: readiness.ready === true, reason: readiness.reason || null, checkedAt: new Date().toISOString() };
+  const blockers = Array.isArray(readiness.blockers) ? [...new Set(readiness.blockers.map(String))] : [];
+  this.readiness = { ...readiness, ready: readiness.ready === true, reason: readiness.reason || blockers[0] || null, blockers, checkedAt: new Date().toISOString() };
   if (!this.readiness.ready && this.status === 'RUNNING') this.status = 'BLOCKED';
+  if (this.readiness.ready && this.status === 'BLOCKED') this.status = 'STOPPED';
   return this.getSnapshot();
  }
 
@@ -82,8 +83,7 @@ export class BrainState {
   this.paused = false;
   this.pauseReason = reason;
   this.status = 'STOPPED';
-  this.mode = null;
-  this.readiness = { ready: false, reason: 'NOT_STARTED' };
+  this.readiness = { ready: false, reason: 'STOPPED', blockers: ['STOPPED'] };
   
   return this.getSnapshot();
  }
