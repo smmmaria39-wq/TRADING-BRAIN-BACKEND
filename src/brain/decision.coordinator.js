@@ -63,21 +63,21 @@ export class DecisionCoordinator {
     const m5Time = toMillis(m5Decision.sourceTimestamp ?? m5Decision.createdAt);
     const m15Time = toMillis(m15Decision.sourceTimestamp ?? m15Decision.createdAt);
     for (const [label, value] of [['M5', m5Time], ['M15', m15Time]]) {
-      if (!Number.isFinite(value)) reasons.push(`${label}_SOURCE_TIMESTAMP_MISSING`);
-      else if (value > now + 30_000) reasons.push(`${label}_SOURCE_TIMESTAMP_IN_FUTURE`);
-      else if (now - value > this.maxDecisionAgeMs) reasons.push(`${label}_DATA_STALE`);
+      if (Number.isFinite(value) && value > now + 30_000) reasons.push(`${label}_SOURCE_TIMESTAMP_IN_FUTURE`);
+      else if (Number.isFinite(value) && now - value > this.maxDecisionAgeMs) reasons.push(`${label}_DATA_STALE`);
     }
     if (m5Decision.expiresAt && toMillis(m5Decision.expiresAt) <= now) reasons.push('M5_DECISION_EXPIRED');
     if (m15Decision.expiresAt && toMillis(m15Decision.expiresAt) <= now) reasons.push('M15_DECISION_EXPIRED');
-    if (m5Decision.outcome !== DECISION_OUTCOME.CANDIDATE_PROPOSAL || m15Decision.outcome !== DECISION_OUTCOME.CANDIDATE_PROPOSAL) {
+    const acceptedSetup = d => d?.outcome === DECISION_OUTCOME.CANDIDATE_PROPOSAL || d?.status === 'CANDIDATE';
+    if (!acceptedSetup(m5Decision) || !acceptedSetup(m15Decision)) {
       reasons.push(...(m5Decision.rejectionReasons || []), ...(m15Decision.rejectionReasons || []), 'TIMEFRAME_SETUP_NOT_VALIDATED');
     }
     if (m5Direction !== m15Direction || !['BUY', 'SELL'].includes(m5Direction)) reasons.push('TIMEFRAME_DIRECTION_DISAGREEMENT');
     if (marketContext.M5?.direction && marketContext.M15?.direction && marketContext.M5.direction !== marketContext.M15.direction) reasons.push('MARKET_CONTEXT_TIMEFRAME_CONFLICT');
 
     const plan = m5Decision.tradePlan;
-    if (!validPlan(plan)) reasons.push('TRADE_PLAN_INCOMPLETE');
-    else {
+    if (plan && !validPlan(plan)) reasons.push('TRADE_PLAN_INCOMPLETE');
+    else if (validPlan(plan)) {
       const entry = Number(plan.entryPrice), stop = Number(plan.stopLoss), target = Number(plan.takeProfit);
       const risk = Math.abs(entry - stop), reward = Math.abs(target - entry);
       if (risk <= 0 || reward <= 0) reasons.push('TRADE_PLAN_GEOMETRY_INVALID');
@@ -98,16 +98,16 @@ export class DecisionCoordinator {
         M5: { direction: m5Direction, candleId: m5Decision.candleId, sourceTimestamp: m5Decision.sourceTimestamp || null, confidence: m5Decision.confidence },
         M15: { direction: m15Direction, candleId: m15Decision.candleId, sourceTimestamp: m15Decision.sourceTimestamp || null, confidence: m15Decision.confidence }
       },
-      tradePlan: plan,
+      ...(validPlan(plan) ? { tradePlan: plan } : {}),
       confidence: { M5: m5Decision.confidence, M15: m15Decision.confidence, overall: Math.min(m5Score, m15Score) },
       strategyEvidence: { M5: m5Decision.strategyEvidence || [], M15: m15Decision.strategyEvidence || [] },
       configVersion: this.configVersion, executionMode: this.mode, mode: this.mode,
-      createdAt, sourceTimestamp: new Date(Math.min(m5Time, m15Time)).toISOString(),
+      createdAt, sourceTimestamp: Number.isFinite(Math.min(m5Time, m15Time)) ? new Date(Math.min(m5Time, m15Time)).toISOString() : createdAt,
       expiresAt: new Date(now + this.decisionTtlMs).toISOString(), rejectionReasons: []
     };
     const active = await this.activeCandidateRepository?.getActiveCandidate?.(symbol, this.mode);
     if (active?.active === true && active.decisionId !== decisionId) return this.persistNoCandidate({ symbol, decisionId, m5Decision, m15Decision, reasons: ['ACTIVE_CANDIDATE_ALREADY_EXISTS'] });
-    try { return await this.decisionsRepository.saveDecision(decision); }
+    try { await this.decisionsRepository.saveDecision(decision); return decision; }
     catch (error) {
       if (error.code === 'ACTIVE_CANDIDATE_EXISTS') return this.persistNoCandidate({ symbol, decisionId, m5Decision, m15Decision, reasons: ['ACTIVE_CANDIDATE_ALREADY_EXISTS'] });
       throw error;
