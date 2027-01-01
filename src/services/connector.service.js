@@ -331,6 +331,7 @@ export class ConnectorService {
       normalizedTimeframe,
       normalized
     );
+    await this.connectors.updateConnector(id, { lastMarketDataAt: new Date(now).toISOString() });
 
     let analysisResult = null;
     let analysisError = null;
@@ -408,59 +409,106 @@ export class ConnectorService {
     return account;
   }
 
-  /** Atomically claim at most one ready, unexpired command for this connector/account. */
-  async claimCommand({ connectorId, accountId, mode } = {}) {
-    const id = requiredString(connectorId, 'connectorId');
-    if (mode !== this.mode) throw new Error('Requested command mode does not match backend runtime mode.');
-    if (this.mode === 'PAPER' || !isExecutionEnabled(this.mode)) throw new Error('Broker command delivery is disabled for the selected runtime mode.');
-    const connector = await this.connectors.getConnector(id);
-    const account = await this.getBoundAccount(id);
-    if (!connector || connector.disabled === true || !account || account.accountId !== accountId || connector.accountId !== accountId) throw new Error('Authenticated connector/account binding is not ready.');
+  /** Queue a risk-approved virtual command. This path is PAPER-only. */
+  async queueSimulationCommand(command = {}) {
+    if (this.mode !== 'PAPER') throw new Error('Virtual simulation commands are PAPER-only.');
+    const connectorId = requiredString(command.connectorId, 'connectorId');
+    const connector = await this.connectors.getConnector(connectorId);
+    if (!connector || connector.disabled === true) throw new Error('Registered, enabled connector is required.');
+    if (command.accountId && command.accountId !== 'virtual') throw new Error('PAPER commands must target the virtual account.');
     const now = Date.now();
-    const result = await this.database.transaction(`commands/${id}`, current => {
+    const ttlMs = Number(command.ttlMs ?? 60000);
+    if (!Number.isInteger(ttlMs) || ttlMs < 1000 || ttlMs > 15 * 60 * 1000) throw new Error('Invalid simulation command TTL.');
+    const { randomUUID } = await import('node:crypto');
+    const commandId = randomUUID();
+    const idempotencyKey = requiredString(command.idempotencyKey, 'idempotencyKey');
+    const record = {
+      schemaVersion: 1, commandId, idempotencyKey, connectorId, accountId: 'virtual',
+      target: { connectorId, accountId: 'virtual' }, mode: 'PAPER', simulationOnly: true,
+      executionTarget: 'VIRTUAL', commandType: String(command.commandType || '').toUpperCase(),
+      decisionId: command.decisionId, positionIntentId: command.positionIntentId,
+      symbol: String(command.symbol || '').toUpperCase(), direction: String(command.direction || '').toUpperCase(),
+      volume: command.volume, stopLoss: command.stopLoss ?? null, takeProfit: command.takeProfit ?? null,
+      positionId: command.positionId ?? null, riskApproval: command.riskApproval,
+      auditReason: command.auditReason, createdAt: new Date(now).toISOString(),
+      issuedAt: new Date(now).toISOString(), expiresAt: new Date(now + ttlMs).toISOString(),
+      status: 'READY', attemptCount: 0, stateHistory: [{ state: 'READY', at: new Date(now).toISOString(), reason: 'PAPER_SIMULATION_READY' }]
+    };
+    const { validateCommand } = await import('../execution/command.validator.js');
+    const validation = validateCommand(record, { now, expectedConnectorId: connectorId, expectedMode: 'PAPER', expectedAccountId: 'virtual' });
+    if (!validation.valid) throw new Error(`Invalid simulation command: ${validation.errors.join(', ')}`);
+    const path = `commands/${connectorId}`;
+    const saved = await this.database.transaction(path, current => {
       const records = current && typeof current === 'object' ? current : {};
-      const eligible = Object.values(records).filter(item => item && item.commandType && item.status === 'READY' && item.connectorId === id && item.accountId === accountId && item.mode === this.mode && Date.parse(item.expiresAt) > now).sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
-      if (!eligible.length) return records;
-      const command = eligible[0];
-      records[command.commandId] = { ...command, status: 'CLAIMED', claim: { connectorId: id, accountId, claimedAt: new Date(now).toISOString(), leaseUntil: new Date(Math.min(Date.parse(command.expiresAt), now + 30000)).toISOString() }, attemptCount: Number(command.attemptCount || 0) + 1, updatedAt: new Date(now).toISOString(), stateHistory: [...(command.stateHistory || []), { state: 'CLAIMED', at: new Date(now).toISOString(), reason: 'CONNECTOR_CLAIM' }] };
-      return records;
+      const prior = Object.values(records).find(item => item?.idempotencyKey === idempotencyKey);
+      if (prior) return records;
+      return { ...records, [commandId]: record };
     });
-    const records = result?.value || {};
-    const claimed = Object.values(records).find(item => item?.status === 'CLAIMED' && item?.claim?.connectorId === id && item?.claim?.claimedAt === new Date(now).toISOString());
-    return claimed || null;
+    const records = saved?.value || {};
+    return Object.values(records).find(item => item?.idempotencyKey === idempotencyKey) || record;
   }
 
-  async recordCommandAcknowledgement({ connectorId, commandId, accountId, mode, acknowledgement = {} } = {}) {
-    const id = requiredString(connectorId, 'connectorId'); const cid = requiredString(commandId, 'commandId');
-    if (typeof acknowledgement.preflightAccepted !== 'boolean') throw new Error('preflightAccepted must be an explicit boolean.');
-    if (mode !== this.mode || this.mode === 'PAPER') throw new Error('Command mode is not eligible for broker acknowledgement.');
-    const account = await this.getBoundAccount(id);
-    if (!account || account.accountId !== accountId) throw new Error('Broker account binding mismatch.');
-    const path = `commands/${id}/${cid}`; const now = Date.now();
-    const result = await this.database.transaction(path, current => {
-      if (!current || current.connectorId !== id || current.accountId !== accountId || current.mode !== this.mode || !current.commandType) return;
-      if (!['CLAIMED', 'SUBMITTED', 'UNKNOWN'].includes(current.status)) return;
-      return { ...current, status: acknowledgement.preflightAccepted === false ? 'REJECTED' : 'SUBMITTED', acknowledgement: { type: 'PREFLIGHT_ACKNOWLEDGEMENT', receivedAt: new Date(now).toISOString(), accepted: acknowledgement.preflightAccepted !== false, reason: String(acknowledgement.reason || '').slice(0, 500) }, issuedAt: current.issuedAt || new Date(now).toISOString(), updatedAt: new Date(now).toISOString(), stateHistory: [...(current.stateHistory || []), { state: acknowledgement.preflightAccepted === false ? 'REJECTED' : 'SUBMITTED', at: new Date(now).toISOString(), reason: 'CONNECTOR_ACKNOWLEDGEMENT' }] };
+  /** Claim one fresh, eligible PAPER simulation command. */
+  async claimCommand({ connectorId, accountId = 'virtual', mode = this.mode } = {}) {
+    const id = requiredString(connectorId, 'connectorId');
+    if (this.mode !== 'PAPER' || mode !== 'PAPER' || accountId !== 'virtual') throw new Error('Only PAPER virtual simulation commands can be claimed.');
+    const connector = await this.connectors.getConnector(id);
+    if (!connector || connector.disabled === true || connector.mode !== 'PAPER') throw new Error('Registered PAPER connector is not ready.');
+    const heartbeat = Date.parse(connector.lastHeartbeatAt || '');
+    const maxAge = this.heartbeatService.maxAgeMs;
+    const now = Date.now();
+    if (!Number.isFinite(heartbeat) || now - heartbeat > maxAge || heartbeat > now + 30000) throw new Error('Connector heartbeat is stale or invalid.');
+    const result = await this.database.transaction(`commands/${id}`, current => {
+      const records = current && typeof current === 'object' ? current : {};
+      let changed = false;
+      for (const [key, item] of Object.entries(records)) {
+        if (item?.status === 'READY' && Date.parse(item.expiresAt) <= now) {
+          records[key] = { ...item, status: 'EXPIRED', updatedAt: new Date(now).toISOString(), stateHistory: [...(item.stateHistory || []), { state: 'EXPIRED', at: new Date(now).toISOString(), reason: 'TTL_EXPIRED' }] };
+          changed = true;
+        }
+      }
+      const eligible = Object.values(records).filter(item => item?.simulationOnly === true && item.executionTarget === 'VIRTUAL' && item.status === 'READY' && item.connectorId === id && item.accountId === 'virtual' && item.mode === 'PAPER' && Date.parse(item.expiresAt) > now).sort((a,b) => Date.parse(a.createdAt)-Date.parse(b.createdAt));
+      if (!eligible.length) return changed ? records : undefined;
+      const item = eligible[0];
+      records[item.commandId] = { ...item, status: 'CLAIMED', claim: { connectorId: id, accountId: 'virtual', claimedAt: new Date(now).toISOString(), leaseUntil: new Date(Math.min(Date.parse(item.expiresAt), now + 30000)).toISOString() }, attemptCount: Number(item.attemptCount || 0) + 1, updatedAt: new Date(now).toISOString(), stateHistory: [...(item.stateHistory || []), { state: 'CLAIMED', at: new Date(now).toISOString(), reason: 'FRESH_CONNECTOR_CLAIM' }] };
+      return records;
     });
-    if (!result?.committed || !result.value) throw new Error('Command is missing, not claimable, or account/mode-bound incorrectly.');
+    if (!result?.committed || !result.value) return null;
+    return Object.values(result.value).find(item => item?.status === 'CLAIMED' && item?.claim?.connectorId === id && item?.claim?.claimedAt === new Date(now).toISOString()) || null;
+  }
+
+  async recordCommandAcknowledgement({ connectorId, commandId, accountId = 'virtual', mode = this.mode, acknowledgement = {} } = {}) {
+    const id = requiredString(connectorId, 'connectorId'); const cid = requiredString(commandId, 'commandId');
+    if (this.mode !== 'PAPER' || mode !== 'PAPER' || accountId !== 'virtual') throw new Error('Only PAPER simulation acknowledgements are accepted.');
+    if (typeof acknowledgement.preflightAccepted !== 'boolean') throw new Error('preflightAccepted must be an explicit boolean.');
+    const now = Date.now(); const path = `commands/${id}/${cid}`;
+    const result = await this.database.transaction(path, current => {
+      if (!current || current.connectorId !== id || current.accountId !== 'virtual' || current.mode !== 'PAPER' || current.simulationOnly !== true) return;
+      if (current.status === (acknowledgement.preflightAccepted ? 'ACKNOWLEDGED' : 'REJECTED')) return current;
+      if (current.status !== 'CLAIMED' || Date.parse(current.expiresAt) <= now) return;
+      const status = acknowledgement.preflightAccepted ? 'ACKNOWLEDGED' : 'REJECTED';
+      return { ...current, status, acknowledgement: { accepted: acknowledgement.preflightAccepted, reason: String(acknowledgement.reason || '').slice(0, 500), receivedAt: new Date(now).toISOString() }, updatedAt: new Date(now).toISOString(), stateHistory: [...(current.stateHistory || []), { state: status, at: new Date(now).toISOString(), reason: 'PAPER_CONNECTOR_ACKNOWLEDGEMENT' }] };
+    });
+    if (!result?.committed || !result.value) throw new Error('Command is not claimable or its connector/account binding mismatched.');
     return { accepted: true, commandId: cid, status: result.value.status, receivedAt: new Date(now).toISOString() };
   }
 
-  async recordExecutionResult({ connectorId, commandId, accountId, mode, resultStatus, brokerResult } = {}) {
+  async recordExecutionResult({ connectorId, commandId, accountId = 'virtual', mode = this.mode, resultStatus, result = {}, brokerResult } = {}) {
     const id = requiredString(connectorId, 'connectorId'); const cid = requiredString(commandId, 'commandId');
-    const normalizedStatus = String(resultStatus || '').toUpperCase();
-    if (!['ACCEPTED', 'FILLED', 'REJECTED', 'UNKNOWN'].includes(normalizedStatus)) throw new Error('Invalid execution result status.');
-    if (mode !== this.mode || this.mode === 'PAPER') throw new Error('Execution result mode mismatch.');
-    if (!brokerResult || typeof brokerResult !== 'object' || Array.isArray(brokerResult)) throw new Error('Broker result object is required.');
-    const account = await this.getBoundAccount(id); if (!account || account.accountId !== accountId) throw new Error('Broker account binding mismatch.');
-    const path = `commands/${id}/${cid}`; const now = Date.now();
-    const result = await this.database.transaction(path, current => {
-      if (!current || current.connectorId !== id || current.accountId !== accountId || current.mode !== this.mode || !current.commandType) return;
-      if (!['SUBMITTED', 'ACCEPTED', 'UNKNOWN'].includes(current.status)) return;
-      return { ...current, status: normalizedStatus, brokerResult: { ...brokerResult, recordedAt: new Date(now).toISOString() }, updatedAt: new Date(now).toISOString(), stateHistory: [...(current.stateHistory || []), { state: normalizedStatus, at: new Date(now).toISOString(), reason: 'BROKER_EXECUTION_RESULT' }] };
+    if (this.mode !== 'PAPER' || mode !== 'PAPER' || accountId !== 'virtual') throw new Error('Broker execution results are prohibited; PAPER virtual results only.');
+    if (brokerResult !== undefined) throw new Error('brokerResult is prohibited for PAPER simulation.');
+    const status = String(resultStatus || '').toUpperCase();
+    if (!['FILLED', 'REJECTED'].includes(status)) throw new Error('PAPER result status must be FILLED or REJECTED.');
+    if (!result || typeof result !== 'object' || Array.isArray(result) || Object.keys(result).length > 30 || Object.keys(result).some(key => /broker|ticket|order.?id|execution.?price|fill.?price/i.test(key))) throw new Error('Invalid or broker-specific simulation result.');
+    const now = Date.now(); const path = `commands/${id}/${cid}`;
+    const saved = await this.database.transaction(path, current => {
+      if (!current || current.connectorId !== id || current.accountId !== 'virtual' || current.mode !== 'PAPER' || current.simulationOnly !== true) return;
+      if (current.status === status) return current;
+      if (!['ACKNOWLEDGED', 'ACCEPTED'].includes(current.status) || Date.parse(current.expiresAt) <= now) return;
+      return { ...current, status, result: { ...result, recordedAt: new Date(now).toISOString() }, updatedAt: new Date(now).toISOString(), stateHistory: [...(current.stateHistory || []), { state: status, at: new Date(now).toISOString(), reason: 'PAPER_SIMULATION_RESULT' }] };
     });
-    if (!result?.committed || !result.value) throw new Error('Command cannot accept this result or command/account binding mismatched.');
-    return { accepted: true, commandId: cid, status: result.value.status, brokerResult: result.value.brokerResult };
+    if (!saved?.committed || !saved.value) throw new Error('Command cannot accept this result or binding mismatched.');
+    return { accepted: true, commandId: cid, status: saved.value.status, result: saved.value.result };
   }
 
   async ingestSymbolMetadata({ connectorId, accountId, symbol, metadata = {} } = {}) {
@@ -480,8 +528,16 @@ export class ConnectorService {
     return { accepted: true, connectorId: id, accountId, mode: this.mode, symbol: normalizedSymbol, receivedAt: record.receivedAt };
   }
 
-  async getReconciliationSnapshot({ connectorId, accountId } = {}) {
-    const id = requiredString(connectorId, 'connectorId'); const account = await this.getBoundAccount(id);
+  async getReconciliationSnapshot({ connectorId, accountId = 'virtual' } = {}) {
+    const id = requiredString(connectorId, 'connectorId');
+    if (this.mode === 'PAPER') {
+      if (accountId !== 'virtual') throw new Error('PAPER reconciliation is bound to the virtual account.');
+      const connector = await this.connectors.getConnector(id);
+      if (!connector || connector.disabled) throw new Error('Registered, enabled connector is required.');
+      const commands = await this.database.get(`commands/${id}`) || {};
+      return { connectorId: id, accountId: 'virtual', mode: 'PAPER', checkedAt: new Date().toISOString(), commands: Object.values(commands).filter(item => item?.simulationOnly === true && item.executionTarget === 'VIRTUAL') };
+    }
+    const account = await this.getBoundAccount(id);
     if (!account || account.accountId !== accountId) throw new Error('Broker account binding mismatch.');
     const commands = await this.database.get(`commands/${id}`) || {};
     return { connectorId: id, accountId, mode: this.mode, checkedAt: new Date().toISOString(), accountSnapshotAt: account.receivedAt, positions: account.positions, pendingOrders: account.pendingOrders, recentDeals: account.recentDeals, commands: Object.values(commands).filter(item => item && item.commandType && ['SUBMITTED', 'ACCEPTED', 'FILLED', 'UNKNOWN'].includes(item.status)) };
