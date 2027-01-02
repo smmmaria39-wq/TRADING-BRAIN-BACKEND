@@ -9,9 +9,11 @@ const block = (...reasons) => ({ allowed: false, reasons });
 const floorTo = (value, step) => Number((Math.floor(value / step + 1e-9) * step).toFixed(8));
 
 export function evaluateRisk({ policy, symbol, stopDistance, account, dayStartEquity, metadata, reserved = [] }) {
+  // Tiered policies are recalculated from current equity on every decision.
+  const limits = policy.tiered ? policy.limitsFor(account) : policy;
   const equity = Number(account?.equity);
   if (!positive(equity) || !positive(dayStartEquity)) return block('ACCOUNT_EQUITY_UNAVAILABLE');
-  if ((dayStartEquity - equity) / dayStartEquity >= policy.maxDailyLoss) return block('DAILY_LOSS_LIMIT');
+  if ((dayStartEquity - equity) / dayStartEquity >= limits.maxDailyLoss) return block('DAILY_LOSS_LIMIT');
   if (!Array.isArray(account.positions) || !Array.isArray(account.pendingOrders)) return block('BROKER_POSITION_OR_ORDER_SNAPSHOT_UNAVAILABLE');
   if (account.pendingOrders.length) return block('PENDING_ORDERS_PRESENT');
   if (!positive(stopDistance)) return block('STOP_DISTANCE_INVALID');
@@ -61,16 +63,16 @@ export function evaluateRisk({ policy, symbol, stopDistance, account, dayStartEq
 
   symbol = String(symbol || '').toUpperCase();
   if (openSymbols.includes(symbol)) return block('SYMBOL_ALREADY_HAS_A_TRADE');
-  if (openSymbols.length >= policy.maxOpenPositions) return block('MAX_OPEN_POSITIONS');
-  if (stopDistance > policy.maxStopDistance[symbol]) return block('STOP_DISTANCE_TOO_WIDE');
+  if (openSymbols.length >= limits.maxOpenPositions) return block('MAX_OPEN_POSITIONS');
+  if (stopDistance > limits.maxStopDistance[symbol]) return block('STOP_DISTANCE_TOO_WIDE');
   if (stopDistance < Number(meta.stopsLevel || 0) * meta.point) return block('STOP_INSIDE_BROKER_STOPS_LEVEL');
 
-  const budget = Math.min(equity * policy.riskPerTrade, equity * policy.maxTotalRisk - openRisk);
+  const budget = Math.min(equity * limits.riskPerTrade, equity * limits.maxTotalRisk - openRisk);
   if (!(budget > 0)) return block('TOTAL_OPEN_RISK_LIMIT');
 
   const marginRoom = Math.min(
-    equity * policy.maxSymbolMargin,
-    equity * policy.maxTotalMargin - Number(account.margin || 0) - reservedMargin,
+    equity * limits.maxSymbolMargin,
+    equity * limits.maxTotalMargin - Number(account.margin || 0) - reservedMargin,
     Number(account.freeMargin) - reservedMargin
   );
   if (!(marginRoom > 0)) return block('MARGIN_LIMIT');
