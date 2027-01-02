@@ -25,9 +25,51 @@ const CEILINGS = Object.freeze({
   MAX_SYMBOL_MARGIN: 0.50
 });
 
+// Account-size tiers, in whole currency units (dollars, not cents).
+// Risk per trade and daily loss never grow; only exposure widens with equity.
+export const TIERS = Object.freeze([
+  Object.freeze({ name: 'MICRO', from: 0, maxOpenPositions: 1, maxTotalRisk: 0.005, maxTotalMargin: 0.10 }),
+  Object.freeze({ name: 'SMALL', from: 50, maxOpenPositions: 2, maxTotalRisk: 0.01, maxTotalMargin: 0.15 }),
+  Object.freeze({ name: 'STANDARD', from: 1000, maxOpenPositions: 3, maxTotalRisk: 0.015, maxTotalMargin: 0.20 })
+]);
+
+// Cent accounts report cents: 1000 USC is a $10 account.
+const CENT_CURRENCIES = new Set(['USC', 'EUC']);
+
+export function tierFor(account) {
+  const equity = Number(account?.equity) / (CENT_CURRENCIES.has(String(account?.currency).toUpperCase()) ? 100 : 1);
+  return [...TIERS].reverse().find(tier => equity >= tier.from) || TIERS[0];
+}
+
+function tieredPolicy() {
+  return Object.freeze({
+    configured: true,
+    problems: [],
+    tiered: true,
+    limitsFor(account) {
+      const tier = tierFor(account);
+      return {
+        tier: tier.name,
+        riskPerTrade: 0.005,
+        maxDailyLoss: 0.02,
+        maxTotalRisk: tier.maxTotalRisk,
+        maxOpenPositions: tier.maxOpenPositions,
+        maxTotalMargin: tier.maxTotalMargin,
+        maxSymbolMargin: 0.10,
+        maxStopDistance: { EURUSD: 0.0025, GBPUSD: 0.003, XAUUSD: 15 }
+      };
+    }
+  });
+}
+
 export function loadBrokerPolicy(mode, env = process.env) {
   if (!['DEMO', 'LIVE'].includes(mode)) {
     return Object.freeze({ configured: false, problems: ['NOT_A_BROKER_MODE'] });
+  }
+
+  // Choosing TIERED is the explicit LIVE configuration; other limit values are ignored.
+  if (String(env[`${mode}_RISK_PROFILE`] ?? '').trim().toUpperCase() === 'TIERED') {
+    return tieredPolicy();
   }
 
   const values = {};
