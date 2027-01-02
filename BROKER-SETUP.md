@@ -50,3 +50,15 @@ One backend runs one mode. Use a separate Firebase database for LIVE.
 - An UNKNOWN command blocks its symbol until broker evidence resolves it. Check it in MT5.
 - Daily loss is measured from the first equity snapshot of each UTC day.
 - The strategy is untested for profitability.
+
+## Automatic limits by account size
+Set `LIVE_RISK_PROFILE=TIERED` (or `DEMO_RISK_PROFILE=TIERED` to test). The other limit variables are then ignored.
+
+| Equity | Tier | Positions | Total open risk | Total margin |
+|---|---|---|---|---|
+| under $50 | MICRO | 1 | 0.5% | 10% |
+| $50 to under $1000 | SMALL | 2 | 1% | 15% |
+| $1000 and over | STANDARD | 3 | 1.5% | 20% |
+
+All tiers: 0.5% risk per trade, 2% daily loss, 10% margin per symbol.
+Accounts in USC or EUC are divided by 100 to find the tier.
