@@ -19,8 +19,10 @@ export class RiskEngine {
     maxInstrumentMargin,
     dataQualityCheck
   } = {}) {
+    mode = String(mode || '').trim().toUpperCase();
     if (!['PAPER', 'DEMO', 'LIVE'].includes(mode)) throw new Error('Unsupported RiskEngine mode.');
-    if (mode !== 'PAPER') throw new Error('RiskEngine supports PAPER mode only in this simulation build.');
+    // PAPER may use its explicit simulation defaults. DEMO/LIVE must supply
+    // their own approved caps; they never inherit PAPER risk settings.
     if (mode === 'PAPER') { maxAggregateRisk ??= 0.015; maxInstrumentRisk ??= 0.005; maxTotalMargin ??= 0.20; maxInstrumentMargin ??= 0.10; }
     if (![maxAggregateRisk, maxInstrumentRisk, maxTotalMargin, maxInstrumentMargin].every(value => Number.isFinite(value) && value > 0 && value < 1)) throw new Error(`${mode} risk and margin caps must be explicitly configured as positive fractions below 1; PAPER caps are not inherited.`);
     this.mode = mode;
@@ -220,10 +222,11 @@ export class RiskEngine {
 
     const instrumentData = instrument || marketData?.instrument || {};
     if (!instrumentData || typeof instrumentData !== 'object' || Array.isArray(instrumentData)) {
-      return { allowed: false, status: 'NO_TRADE', mode: this.mode, size: 0, sizing, reasons: ['INSTRUMENT_METADATA_INVALID'] };
+      return { allowed: false, status: 'NO_TRADE', mode: this.mode, size: 0, reasons: ['INSTRUMENT_METADATA_INVALID'] };
     }
 
-    const sizing = this.sizer.calculate({
+    let sizing;
+    try { sizing = this.sizer.calculate({
       virtualEquity: this.mode === 'PAPER' ? Number(account.equity) : undefined,
       accountEquity: this.mode === 'PAPER' ? undefined : Number(account.equity),
       mode: this.mode,
@@ -231,9 +234,9 @@ export class RiskEngine {
       stopLoss: stop,
       instrument: instrumentData,
       accountCurrency: account.currency
-    });
+    }); } catch { return { allowed: false, status: 'NO_TRADE', mode: this.mode, size: 0, reasons: ['POSITION_SIZING_FAILED'] }; }
 
-    if (!sizing.allowed) {
+    if (!sizing?.allowed) {
       return {
         allowed: false,
         status: 'NO_TRADE',
@@ -248,7 +251,7 @@ export class RiskEngine {
     const proposedRisk = Number(sizing.estimatedRisk);
     if (this.exposure) {
       const exposureAmount = Number(plan.exposureAmount ?? (Number(instrumentData.exposurePerLot) * sizing.size));
-      const exposureCheck = this.exposure.evaluate({ positions, symbol: candidate.symbol, proposedExposure: exposureAmount, mode: this.mode });
+      const exposureCheck = this.exposure.evaluate({ positions, symbol: candidate.symbol, proposedExposure: exposureAmount, accountEquity: equity, mode: this.mode });
       if (!exposureCheck.allowed) return { allowed: false, status: 'NO_TRADE', mode: this.mode, size: 0, sizing, exposure: exposureCheck, reasons: exposureCheck.reasons };
     } else {
       return { allowed: false, status: 'NO_TRADE', mode: this.mode, size: 0, sizing, reasons: ['EXPOSURE_POLICY_UNAVAILABLE'] };
