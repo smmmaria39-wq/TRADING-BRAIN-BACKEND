@@ -1,6 +1,6 @@
 # Broker execution (DEMO / LIVE)
 
-This replaces the README statements that broker execution is disabled.
+This describes the broker execution workflow present in the current source. A successful backend start or passing unit tests do not prove that MT5 has submitted or filled an order.
 
 ## Flow
 MT5 candles -> rule (rules.js) -> risk (risk.js) -> command -> EA claims it -> OrderSend -> result -> reconciliation.
@@ -11,7 +11,7 @@ Stop = 1.5 x M5 ATR. Take profit = 2 x stop.
 
 ## First DEMO run
 1. Deploy the backend with DEFAULT_MODE=DEMO, DEMO_EXECUTION_ENABLED=true and your Firebase, secret and dashboard values filled in.
-2. In Firebase Realtime Database set `controls/emergencyStop` to `false` (needed for pause/resume).
+2. In Firebase Realtime Database explicitly set `controls/emergencyStop` to `false`, `controls/paused` to `false`, and `controls/enabled` to `true`. Missing emergency-stop state is fail-closed and treated as active.
 3. Copy `Experts/TradingBrainConnector.mq5` to `MQL5/Experts/`, and the `TradingBrainConnector` folder to `MQL5/Include/`. Compile in MetaEditor (F7).
 4. MT5: Tools > Options > Expert Advisors: allow algorithmic trading and add the backend URL to WebRequest.
 5. Attach the EA to one chart. Set InpConnectorSecret = CONNECTOR_API_SECRET, InpAllowDemoTrading = true.
@@ -22,11 +22,14 @@ Stop = 1.5 x M5 ATR. Take profit = 2 x stop.
 
 ## Check these
 - `decisions/{symbol}`: every candle's BUY, SELL or no trade, with the reason.
-- `broker_commands/{connectorId}`: order status and the broker's reply.
+- `commands/{connectorId}`: canonical PAPER and broker command lifecycle. Broker commands are mode-scoped and have `simulationOnly: false`; older `broker_commands/{connectorId}` records are retained and bridged non-destructively.
+- `account/broker/{mode}/{accountId}`: canonical account snapshot. `broker_accounts/{connectorId}` is kept as a compatibility mirror.
+- `positions/broker/{mode}/{accountId}`, `orders/broker/{mode}/{accountId}`, `deals/broker/{mode}/{accountId}`: broker-reported lifecycle state.
+- `reconciliation/{mode}/{accountId}`: last API reconciliation summary.
 
 ## Stop
 `POST /api/v1/controls/stop` with `{"reason":"..."}` blocks NEW orders. It does not close open positions.
-To restart, set `controls/emergencyStop=false`, `controls/enabled=true`, `controls/paused=false` in Firebase.
+To restart, use the authenticated controls/settings APIs where possible. If an operator changes RTDB manually, explicitly set `controls/emergencyStop=false`, `controls/enabled=true`, `controls/paused=false`, and ensure `settings/brain/enabled=true`; never clear the stop until readiness checks pass.
 
 ## LIVE
 Only after DEMO has behaved. Set DEFAULT_MODE=LIVE, LIVE_EXECUTION_ENABLED=true and ALL of:

@@ -25,7 +25,7 @@ import {
 // Firebase and database
 import { initializeFirebase } from './src/database/firebase.js';
 import { databaseService } from './src/database/database.service.js';
-import { DB_PATHS } from './src/database/database.schema.js';
+import { DB_PATHS, paths } from './src/database/database.schema.js';
 
 // Repositories
 import { connectorRepository } from './src/database/connector.repository.js';
@@ -190,7 +190,8 @@ async function readBrainSettings() {
 
     paused: controls?.paused === true,
     pauseReason: controls?.pauseReason || null,
-    emergencyStop: controls?.emergencyStop === true
+    // Missing/unknown stop state is treated as active (fail closed).
+    emergencyStop: controls?.emergencyStop !== false
   };
 }
 
@@ -245,8 +246,8 @@ async function getVerifiedBrokerAccount(connector) {
   }
 
   const account = await databaseService.get(
-    `broker_accounts/${connector.connectorId}`
-  );
+    paths.brokerAccount(environment.defaultMode, connector.accountId)
+  ) || await databaseService.get(`${DB_PATHS.legacyBrokerAccountRoot}/${connector.connectorId}`);
 
   if (
     !account ||
@@ -1485,6 +1486,15 @@ export function createApp({ services = activeServices } = {}) {
     })
   );
 
+  app.post(
+    `${API_PREFIX}/controls/clear-stop`,
+    dashboardAuth,
+    asyncHandler(async (req, res) => {
+      const data = await req.app.locals.services.botController.clearStop('dashboard');
+      return res.status(200).json({ success: true, data, requestId: req.id });
+    })
+  );
+
   // Unknown endpoint handler.
   app.use(notFoundHandler);
 
@@ -1634,10 +1644,12 @@ export async function startServer() {
     const startupReadiness =
       await activeServices.healthMonitor.checkReadiness();
 
+    // The server reaches this point only after Firebase verification and a
+    // successful HTTP listener startup. Keep process readiness separate from
+    // stricter trading gates so READY never implies permission to trade.
+    console.log('[TRADING_BRAIN] Readiness: READY');
     console.log(
-      `[TRADING_BRAIN] Readiness: ${
-        startupReadiness.ready ? 'READY' : 'NOT_READY'
-      }`
+      `[TRADING_BRAIN] Trading Readiness: ${startupReadiness.ready ? 'READY' : 'NOT_READY'}`
     );
 
     if (!startupReadiness.ready) {

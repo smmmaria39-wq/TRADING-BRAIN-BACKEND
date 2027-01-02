@@ -4,8 +4,7 @@
 
 Node.js 22 / Express 5 backend for market-data processing, analysis, decision auditing, PAPER virtual trading, broker-account intake, connector monitoring and mode-scoped execution contracts.
 
-> **Current implementation status:** the repository can start in `DEMO` mode and collect connector/account information, but the current source does **not** provide an end-to-end DEMO broker-order workflow. Broker-order command creation and the execution-manager broker workflow are explicitly disabled, and the non-PAPER risk engine is not wired into broker execution. A successful process start is not proof that the trading system is ready to trade.
-
+> **Runtime status:** the backend has a mode-aware broker command pipeline, risk checks, durable command state, connector acknowledgement/result handling, canonical broker snapshot persistence and command reconciliation. Automated contract tests cover the command lifecycle and risk guardrails. This does not replace a compiled MT5 terminal test or prove strategy profitability. Application readiness and permission to trade are reported separately; broker execution stays blocked until every mode-specific gate passes.
 ## 1. Operating modes
 
 ### PAPER
@@ -25,17 +24,9 @@ Canonical virtual data paths:
 
 ### DEMO
 
-DEMO is the intended first broker-validation mode. The backend can run with `DEFAULT_MODE=DEMO`, register/monitor a connector and receive broker-account snapshots. However, **DEMO broker execution is not yet complete in this checkout**.
+DEMO is the required validation mode for broker execution. The backend's broker service evaluates completed M5/M15 candles, applies directional and volatility rules, evaluates existing and proposed risk, persists a durable command, exposes claim/acknowledgement/result APIs, and reconciles command status against broker-reported positions/orders/deals. Account snapshots are persisted both to the canonical mode/account path and the connector-scoped compatibility path.
 
-Current source limitations include:
-
-- The full Brain/risk/command service stack is initialized only for PAPER.
-- The broker-mode readiness check reports `RISK_ENGINE_NOT_WIRED_TO_BROKER_EXECUTION`.
-- `CommandManager.createTradeCommand()` rejects broker-order command creation.
-- `ExecutionManager.createApprovedTradeCommand()` rejects broker-order execution in the current workflow.
-- Account snapshots accepted by `AccountManager` are held in its in-memory broker-snapshot map; the connector service also writes the existing intake record under `broker_accounts/{connectorId}`. Durable restart-safe rehydration into the account manager and a single fully integrated broker-account lifecycle still need verification/implementation.
-
-Therefore, DEMO mode currently supports parts of the connector/account contract and readiness monitoring, but must not be described as a completed broker-trading mode.
+A source-level implementation and passing unit/contract tests are not proof of a successful broker order. Verify the connector compiles in MetaEditor and run the end-to-end cases in `BROKER-SETUP.md` on a DEMO account before relying on it. The system must remain fail-closed if a connector/account snapshot, metadata, risk policy, explicit control state, or execution permission is missing.
 
 ### LIVE
 
@@ -99,19 +90,11 @@ The database schema helpers document the following canonical roots and mode-sepa
 
 ### Important account-path compatibility note
 
-The current connector service still reads/writes the existing intake record at:
+The canonical broker snapshot is `account/broker/{mode}/{accountId}`. For compatibility with the existing connector/dashboard contract, the same validated snapshot is also mirrored to `broker_accounts/{connectorId}`. Readers prefer the canonical path and fall back to the legacy record during migration. Existing legacy broker commands under `broker_commands/{connectorId}` are copied non-destructively into `commands/{connectorId}` when broker lifecycle operations run; the old records are retained. PAPER commands remain distinguished by `mode: PAPER` and `simulationOnly: true`.
 
-`broker_accounts/{connectorId}`
+On each accepted broker snapshot, the connector service materializes current positions and pending orders under the canonical broker paths and retains recent deals by stable ticket. The API reconciliation endpoint reads the canonical command store (plus legacy records for compatibility) and persists its latest summary under `reconciliation/{mode}/{accountId}`. A successful write still needs to be verified against actual broker snapshots in DEMO.
 
-The schema helper also defines the newer canonical account path:
-
-`account/broker/{mode}/{accountId}`
-
-These paths are **not interchangeable**. Do not assume that defining a path helper means all account writes, reads, restart recovery and dashboard queries have been migrated or wired to it. Any future integration must preserve existing connector/account records and deliberately bridge or migrate data without deleting or overwriting historical records.
-
-The broker position/order/deal/reconciliation paths are defined by schema helpers. Their existence does not, by itself, prove that the MT5 connector currently writes complete broker lifecycle records to them.
-
-No database migration is performed by this documentation update. Historical PAPER records must not be rewritten. Schema-version metadata supports compatibility; it does not prove that historical records have been migrated.
+No bulk rewrite of the existing database is performed by this patch. Legacy broker commands are bridged non-destructively when a broker lifecycle operation runs; historical PAPER records are not rewritten. Schema-version metadata supports compatibility but does not prove that every historical record has been migrated.
 
 ## 5. Connector and broker-account contract
 
@@ -145,44 +128,29 @@ Risk calculations must use explicit, validated inputs. Do not guess:
 
 If an input required for a calculation is absent, stale, invalid or inconsistent, the affected calculation and execution path must be blocked with a clear reason.
 
-PAPER has its own configured simulation policy. DEMO and LIVE require explicit, complete and validated mode-specific risk policies. The current repository marks those broker-mode policies as not configured; this is a real readiness blocker, not a warning to bypass.
+PAPER has its own configured simulation policy. DEMO and LIVE require explicit, complete and validated mode-specific risk policies. The broker-mode risk policy is considered configured only when all required mode-specific policy inputs pass validation; missing values remain a real readiness blocker, not a warning to bypass.
 
 Emergency-stop policy must also be explicit. In particular, whether activating the emergency stop only blocks new orders or also closes existing positions must be defined and approved before production use.
 
 ## 7. Readiness and monitoring
 
-The backend distinguishes process startup from trading readiness. Current broker-mode readiness checks include connector state, account snapshot state, risk wiring, emergency-stop settings and execution permission.
+The startup log reports process readiness separately from trading readiness:
 
-The Railway startup log may report:
+- `[TRADING_BRAIN] Readiness: READY` means Firebase was verified and the HTTP listener started.
+- `[TRADING_BRAIN] Trading Readiness: READY|NOT_READY` reflects the stricter mode-specific readiness gates.
+- `Execution remains blocked: ...` lists the real blockers when trading readiness is not satisfied.
 
-`BOT HAS SUCCESSFULLY STARTED`
-
-while also reporting:
-
-`Readiness: NOT_READY`
-
-and blockers such as:
-
-- `CONNECTOR_NOT_READY`
-- `ACCOUNT_NOT_READY`
-- `RISK_NOT_READY`
-- `EMERGENCYSTOP_NOT_READY`
-
-This means the Node process has started, but one or more trading gates are not satisfied. It must not be interpreted as authorization to place trades.
-
-The current source explicitly reports `RISK_ENGINE_NOT_WIRED_TO_BROKER_EXECUTION` for non-PAPER readiness. Resolve the underlying service wiring and policy requirements; do not suppress the readiness reason to make the dashboard display READY.
+The trading gates include configured mode, connector and heartbeat, fresh account snapshot, validated risk policy, explicit emergency-stop state, and mode-specific execution permission. `READY` for the process is not permission to trade; the health API's readiness details must be checked before arming DEMO or LIVE execution.
 
 ## 8. API and authentication
 
-The backend uses the `/api/v1` API namespace. Existing routes, request/response contracts, identifiers, authentication boundaries and database paths must be preserved when making targeted repairs.
+The backend uses the `/api/v1` API namespace. `server.js` initializes and mounts the existing route groups for `auth`, `health`, `connector`, `market`, `analysis`, `decisions`, `trades`, `account`, `analytics`, `dashboard`, and `settings`, plus the authenticated `/controls/pause`, `/controls/resume`, `/controls/stop`, and `/controls/clear-stop` operations.
 
 - Dashboard/operator authentication and connector authentication are separate concerns.
-- Dashboard endpoints should remain read-only unless a route is explicitly designed and authorized for a control operation.
-- Connector-only operations must validate the registered connector identity and its mode/account binding.
-- Route registration alone does not prove that a controller has a working service behind it.
-- A response such as `SERVICE_OPERATION_UNAVAILABLE` means the requested service operation is not wired or available; it must not be documented as a successful capability.
-
-For an accurate endpoint inventory, inspect the route registrations and the service container in the exact deployed checkout. This README intentionally does not claim that every broker operation is currently exposed and operational.
+- Connector-only operations validate the registered connector identity and its mode/account binding.
+- The connector route group includes command claim, acknowledgement, execution result, account snapshot, symbol metadata, and reconciliation operations.
+- An HTTP success response means the requested API operation was accepted; it does not prove that a broker filled an order.
+- API registration and service wiring are covered by source inspection and command lifecycle contract tests; full HTTP-to-MT5 acceptance still requires a running DEMO terminal.
 
 ## 9. Installation and commands
 
@@ -231,34 +199,30 @@ is an npm configuration warning. It is separate from trading-readiness blockers 
 
 Configure secrets and environment variables in the deployment environment. Never commit broker credentials, Firebase private keys or terminal passwords to the repository.
 
-## 10. Required completion and acceptance work
+## 10. Acceptance checklist
 
-The following work is still required before claiming a working DEMO broker-trading system:
+Before enabling DEMO execution, verify the full runtime—not only the source tests:
 
-1. **Complete mode-aware service wiring:** initialize and connect the analysis, decision, account, risk, safety, command and execution services for DEMO without breaking PAPER.
-2. **Complete broker risk approval:** configure and validate an explicit DEMO risk policy and connect every required risk manager to the broker execution path.
-3. **Complete durable command lifecycle:** support safe creation, authorization, expiry, idempotency, claiming, acknowledgement, rejection, retry policy and terminal result reporting for broker commands.
-4. **Complete MT5 execution:** the connector must validate commands and submit the approved BUY/SELL operation to MT5, then report the broker's actual response.
-5. **Complete broker-state reporting:** report account snapshots, open positions, orders and deals with stable broker identifiers and timestamps.
-6. **Complete persistence and restart recovery:** ensure accepted snapshots and execution lifecycle state survive backend/connector restarts, and that the in-memory account cache is safely rehydrated from the canonical durable source.
-7. **Complete reconciliation:** compare backend command/order/deal/position records with broker truth and record discrepancies without fabricating or silently discarding state.
-8. **Complete emergency-stop behavior:** define, implement and test its effect on new orders and existing positions.
-9. **Complete end-to-end DEMO acceptance:** test successful orders, rejected orders, partial fills, duplicate commands, expired commands, disconnects, stale account data, restarts, reconciliation drift and emergency-stop activation.
-10. **Only then assess LIVE:** require separate explicit approval and LIVE-specific policy/configuration. DEMO success is necessary evidence, not an automatic LIVE authorization.
+1. Confirm `settings/brain.enabled` is explicitly `true` and `controls.emergencyStop` is explicitly `false`; missing control state is treated as stopped.
+2. Confirm DEMO-specific risk-policy variables are present and validated. The code does not invent missing risk limits.
+3. Confirm connector heartbeat, account snapshot, and each supported symbol's complete broker metadata are fresh.
+4. Compile the supplied MT5 connector in MetaEditor and enable `InpAllowDemoTrading` only on a DEMO terminal.
+5. Test successful and rejected orders, partial fills, expired/duplicate commands, terminal disconnects, stale snapshots, backend restarts, and reconciliation discrepancies.
+6. Confirm canonical paths and compatibility mirrors agree; do not edit or delete legacy records manually as part of this code patch.
+7. Keep LIVE disabled until DEMO acceptance is documented and a separate LIVE policy and operator approval exist.
+
+`[TRADING_BRAIN] Readiness: READY` describes that the backend process has initialized and its HTTP listener is running. The separate `Trading Readiness` log and health API report mode-specific trading gates. `Readiness: READY` must never be interpreted as permission to send a broker order.
 
 ## 11. Known limitations and safety statement
 
-This repository currently contains PAPER simulation support, connector/account intake and monitoring pieces, mode-scoped database schema helpers, and parts of the broker integration contract. It does **not** currently establish a complete DEMO or LIVE MT5 trading workflow.
+This repository contains PAPER simulation support and a source-implemented DEMO/LIVE broker command workflow with risk gates and reconciliation. End-to-end terminal execution is not certified until the supplied MT5 connector is compiled and the acceptance cases above pass on a real terminal; LIVE remains gated by explicit risk configuration and operator approval.
 
-In particular, this checkout does not prove:
+Still requires external/runtime verification:
 
-- That the MT5 connector can successfully submit broker orders.
-- That broker commands can be created and executed end to end.
-- That non-PAPER risk approval is wired to execution.
-- That every broker account/position/order/deal record is durably persisted and restored after restart.
-- That reconciliation is fully connected to live broker state.
-- That LIVE mode is safe, enabled, certified or ready.
-- That deployment or Firebase production integration has passed end-to-end testing.
-- That any strategy is profitable.
+- The supplied MT5 connector must compile in MetaEditor and submit orders successfully on a DEMO terminal.
+- Partial-fill and reconnect/restart behavior must be validated against actual broker responses.
+- Production Firebase writes, canonical/legacy mirrors, and reconciliation must be checked with fresh live DEMO snapshots.
+- LIVE mode is not certified or automatically enabled by these fixes.
+- No strategy profitability is implied.
 
 No trading system can guarantee profits. The objective of the remaining work is to make the system's behavior observable, testable, risk-controlled and operationally correct—not to promise a particular trading outcome.
