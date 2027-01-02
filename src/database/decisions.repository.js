@@ -79,7 +79,7 @@ async function saveIdempotently(record) {
     const prior = all[record.decisionId];
     if (prior) return all;
     if (record.status === DECISION_STATUS.CANDIDATE) {
-      const active = Object.values(all).find(item => item?.active === true && item.status === DECISION_STATUS.CANDIDATE && item.executionMode === record.executionMode);
+      const active = Object.values(all).find(item => item?.active === true && item.status === DECISION_STATUS.CANDIDATE && item.executionMode === record.executionMode && !(Date.parse(item.expiresAt) <= Date.now()));
       if (active) return undefined;
     }
     return { ...all, [record.decisionId]: record };
