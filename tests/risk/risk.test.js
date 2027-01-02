@@ -47,9 +47,12 @@ test('safety guard fails closed when controls or readiness dependencies are unav
   await assert.rejects(guard.assertAllowed({}), error => error.code === 'SAFETY_GATE_BLOCKED');
 });
 
-test('risk engine refuses non-PAPER mode and blocks invalid market data before sizing', async () => {
+test('risk engine accepts configured DEMO and LIVE modes and blocks invalid market data before sizing', async () => {
   const deps = { safetyGuard: passGuard, lotSizeManager: { calculate: () => ({ allowed: true, size: 1 }) }, exposureManager: new ExposureManager({ maxPortfolioExposure: 100, maxSymbolExposure: 100 }), drawdownManager: new DrawdownManager({ maximumDrawdownFraction: 0.5, pause: async () => {} }), positionLimits: new PositionLimits({ maxOpenPositions: 5 }), stopLossManager: new StopLossManager({ maximumStopDistance: 0.1 }), dataQualityCheck: async () => false, exposureCalculator: async () => 10 };
-  assert.throws(() => new RiskEngine({ ...deps, mode: 'LIVE' }), /PAPER mode only/);
+  const modeCaps = { maxAggregateRisk: 0.02, maxInstrumentRisk: 0.01, maxTotalMargin: 0.25, maxInstrumentMargin: 0.15 };
+  assert.equal(new RiskEngine({ ...deps, ...modeCaps, mode: 'DEMO' }).mode, 'DEMO');
+  assert.equal(new RiskEngine({ ...deps, ...modeCaps, mode: 'LIVE' }).mode, 'LIVE');
+  assert.throws(() => new RiskEngine({ ...deps, mode: 'LIVE' }), /explicitly configured/);
   const engine = new RiskEngine(deps);
   const result = await engine.evaluate({ candidate: { symbol: 'EURUSD', direction: 'BULLISH', entryPrice: 1.1, stopLoss: 1.09 }, account: { peakEquity: 1000, equity: 1000 }, marketData: {}, controls: { mode: 'PAPER' } });
   assert.equal(result.allowed, false);
@@ -86,4 +89,6 @@ test('account mode validation rejects unknown broker mode and missing broker ide
   assert.equal(validateAccount(base, {mode:'DEMO'}).valid, true);
   assert.equal(validateAccount({...base, broker:''}, {mode:'DEMO'}).valid, false);
   assert.equal(validateAccount({...base, mode:'PAPER'}, {mode:'DEMO'}).valid, false);
+  const live = {...base, accountType:'REAL', mode:'LIVE'};
+  assert.equal(validateAccount(live, {mode:'LIVE'}).valid, true);
 });
