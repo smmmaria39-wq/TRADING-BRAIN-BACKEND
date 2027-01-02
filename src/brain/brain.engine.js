@@ -36,7 +36,7 @@ export class BrainEngine {
     const {history,latest}=combined;
     const [m5Features,m15Features]=await Promise.all([this.m5Engine.analyze({symbol,candles:history.M5}),this.m15Engine.analyze({symbol,candles:history.M15})]);
     if(m5Features.status==='NO_CANDIDATE'||m15Features.status==='NO_CANDIDATE')return {status:'NO_CANDIDATE',reason:'TIMEFRAME_ANALYSIS_NOT_READY',details:{M5:m5Features.reason||null,M15:m15Features.reason||null},mode:this.mode};
-    const [m5Strategies,m15Strategies]=await Promise.all([this.strategyManager.evaluate({symbol,timeframe:'M5',candle:latest.M5,features:m5Features}),this.strategyManager.evaluate({symbol,timeframe:'M15',candle:latest.M15,features:m15Features})]);
+    const [m5Strategies,m15Strategies]=await Promise.all([this.strategyManager.evaluate({symbol,timeframe:'M5',candle:latest.M5,candles:history.M5,features:m5Features}),this.strategyManager.evaluate({symbol,timeframe:'M15',candle:latest.M15,candles:history.M15,features:m15Features})]);
     const m5Decision=this.decisionEngine.generate({symbol,timeframe:'M5',candleId:latest.M5.candleId||latest.M5.id,strategyResults:m5Strategies.results});
     const m15Decision=this.decisionEngine.generate({symbol,timeframe:'M15',candleId:latest.M15.candleId||latest.M15.id,strategyResults:m15Strategies.results});
     const confirmation=confirmTimeframes({m5:{status:m5Decision.status==='PENDING_CONFIRMATION'?'SIGNAL':m5Decision.status,direction:m5Decision.direction,sourceTimestamp:m5Features.sourceTimestamp},m15:{status:m15Decision.status==='PENDING_CONFIRMATION'?'SIGNAL':m15Decision.status,direction:m15Decision.direction,sourceTimestamp:m15Features.sourceTimestamp}});

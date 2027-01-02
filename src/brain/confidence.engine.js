@@ -25,7 +25,9 @@ export class ConfidenceEngine {
     const missing = this.requiredComponents.filter(name => !byName.has(name));
     if (missing.length) { const error = new Error(`Missing mandatory confidence evidence: ${missing.join(', ')}`); error.code='MISSING_CONFIDENCE_EVIDENCE'; error.missing=missing; throw error; }
     const breakdown = this.requiredComponents.map(name => ({ name, score: byName.get(name), weight: this.weights[name], weightedContribution: byName.get(name)*this.weights[name] }));
-    return { score: breakdown.reduce((sum,item)=>sum+item.weightedContribution,0), mode:this.mode, calculationVersion:this.calculationVersion, configVersion:this.calculationVersion, appliedWeight:breakdown.reduce((s,x)=>s+x.weight,0), totalConfiguredWeight:1, evidence:breakdown, calculatedAt:new Date().toISOString(), interpretation:'EVIDENCE_SCORE_NOT_A_GUARANTEE' };
+    const score = breakdown.reduce((sum,item)=>sum+item.weightedContribution,0);
+    if (!Number.isFinite(score) || score < 0 || score > 100) { const error = new Error('Calculated confidence score is invalid.'); error.code = 'CONFIDENCE_RESULT_INVALID'; throw error; }
+    return { score, mode:this.mode, calculationVersion:this.calculationVersion, configVersion:this.calculationVersion, appliedWeight:breakdown.reduce((s,x)=>s+x.weight,0), totalConfiguredWeight:1, evidence:breakdown, calculatedAt:new Date().toISOString(), interpretation:'EVIDENCE_SCORE_NOT_A_GUARANTEE' };
   }
 }
 export default ConfidenceEngine;

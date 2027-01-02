@@ -92,6 +92,7 @@ export class DecisionEngine {
     const identity = createHash('sha256').update([symbol, timeframe, candleId, this.config.configVersion || '1.0', this.mode].join(':')).digest('hex');
     return {
       decisionId: identity, symbol, timeframe, candleId,
+      decision: direction,
       mode: this.mode, executionMode: this.mode,
       direction, status: DECISION_STATUS.PENDING_CONFIRMATION,
       outcome: DECISION_OUTCOME.CANDIDATE_PROPOSAL,
@@ -109,6 +110,7 @@ export class DecisionEngine {
       symbol: String(symbol || '').toUpperCase(), timeframe, candleId,
       mode: this.mode, executionMode: this.mode,
       direction: neutral ? DECISION_DIRECTION.HOLD : DECISION_DIRECTION.NONE,
+      decision: 'NO_TRADE',
       status: neutral ? DECISION_STATUS.HOLD : DECISION_STATUS.NO_CANDIDATE,
       outcome: neutral ? DECISION_OUTCOME.HOLD : DECISION_OUTCOME.NO_CANDIDATE,
       confidence, strategyEvidence: strategyResults,
