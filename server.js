@@ -69,6 +69,8 @@ import { PositionLimits } from './src/risk/position.limits.js';
 import { AccountManager } from './src/account/account.manager.js';
 import { assertValidAccount } from './src/account/account.validator.js';
 import { CommandManager } from './src/execution/command.manager.js';
+import { BrokerTradingService } from './src/execution/broker/broker-trading.service.js';
+import { loadBrokerPolicy } from './src/config/broker-policy.js';
 import { notificationService } from './src/services/notification.service.js';
 import AuthenticationService, {
   verifyDashboardPassword
@@ -372,14 +374,17 @@ function initializeHealthMonitor({
           return true;
         }
 
-        // initializeServices currently does not construct/wire a RiskEngine
-        // into a broker command approval pipeline. Never report it as ready.
-        return {
-          ok: false,
-          details: {
-            reason: 'RISK_ENGINE_NOT_WIRED_TO_BROKER_EXECUTION'
-          }
-        };
+        const policy = loadBrokerPolicy(environment.defaultMode);
+
+        return policy.configured
+          ? true
+          : {
+              ok: false,
+              details: {
+                reason: 'RISK_POLICY_INCOMPLETE',
+                missing: policy.problems
+              }
+            };
       },
 
       emergencyStop: async () => {
@@ -1179,10 +1184,31 @@ function initializeServices() {
     analysisService.brain = brainEngine;
   }
 
+  if (environment.defaultMode !== 'PAPER') {
+    const brokerTrading = new BrokerTradingService({
+      mode: environment.defaultMode,
+      policy: loadBrokerPolicy(environment.defaultMode),
+      database: databaseService,
+      marketDataRepository,
+      decisionsRepository,
+      getConnector: async () =>
+        (await getVerifiedConnector(heartbeatService))?.connector || null,
+      getSettings: readBrainSettings,
+      executionEnabled: () => isExecutionEnabled(environment.defaultMode)
+    });
+
+    analysisService.brain = brokerTrading;
+    connectorService.brokerExecution = brokerTrading;
+  }
+
   const botController = new BotController({
     readinessCheck: async () => {
       const result = await healthMonitor.checkReadiness();
-      return result.ready === true;
+      // A pause fails the emergency-stop gate, so resume must ignore that one
+      // gate. BotController.resume() checks the emergency stop itself.
+      return result.reasons.every(
+        reason => reason === 'EMERGENCYSTOP_NOT_READY'
+      );
     }
   });
 

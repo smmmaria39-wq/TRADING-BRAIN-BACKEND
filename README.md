@@ -1,5 +1,7 @@
 # TRADING-BRAIN Backend
 
+> **Broker execution:** see BROKER-SETUP.md. Statements below that it is disabled are outdated.
+
 Node.js 22 / Express 5 backend for market-data processing, analysis, decision auditing, PAPER virtual trading, broker-account intake, connector monitoring and mode-scoped execution contracts.
 
 > **Current implementation status:** the repository can start in `DEMO` mode and collect connector/account information, but the current source does **not** provide an end-to-end DEMO broker-order workflow. Broker-order command creation and the execution-manager broker workflow are explicitly disabled, and the non-PAPER risk engine is not wired into broker execution. A successful process start is not proof that the trading system is ready to trade.
