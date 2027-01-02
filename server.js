@@ -1077,6 +1077,16 @@ function initializeServices() {
         );
       }
 
+      // An emergency stop leaves controls.enabled=false. Re-enable it here,
+      // but only after the stop has been explicitly cleared.
+      if (body.enabled === true) {
+        await databaseService.transaction(DB_PATHS.controls, current =>
+          current?.emergencyStop === false
+            ? { ...current, enabled: true, updatedAt: new Date().toISOString() }
+            : current
+        );
+      }
+
       return readBrainSettings();
     }
   });
