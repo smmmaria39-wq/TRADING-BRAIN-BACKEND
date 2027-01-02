@@ -3,13 +3,14 @@
 // Purpose: DEMO / LIVE pipeline: closed candle -> rule -> risk -> command,
 //          then claim by the MT5 connector, broker result and reconciliation.
 //
-// Command states: PENDING -> CLAIMED -> FILLED | ACCEPTED | REJECTED | UNKNOWN
+// Command states: PENDING -> CLAIMED -> FILLED | PARTIAL | ACCEPTED | REJECTED | UNKNOWN
 //                 PENDING -> EXPIRED
 // A claimed command is never delivered a second time.
 // ===============================================
 import { createHash, randomUUID } from 'node:crypto';
 import { RULES, indicatorsFor, decide } from './rules.js';
 import { evaluateRisk } from './risk.js';
+import { DB_PATHS, paths } from '../../database/database.schema.js';
 
 const SYMBOLS = ['EURUSD', 'GBPUSD', 'XAUUSD'];
 const COMMAND_TTL_MS = 60_000;
@@ -19,7 +20,10 @@ const CANDLE_MAX_AGE_MS = 10 * 60_000;
 const UNKNOWN_AFTER_MS = 60_000;
 const NOT_AT_BROKER_AFTER_MS = 10 * 60_000;
 
-const root = connectorId => `broker_commands/${connectorId}`;
+// Canonical command lifecycle path; PAPER and broker records coexist by mode/simulationOnly discriminator.
+const root = connectorId => paths.commands(connectorId);
+const legacyRoot = connectorId => `${DB_PATHS.legacyBrokerCommandRoot}/${connectorId}`;
+const accountPath = (mode, accountId) => paths.brokerAccount(mode, accountId);
 const tagOf = commandId => `TB-${commandId}`;
 const hash = parts => createHash('sha256').update(parts.join(':')).digest('hex');
 const iso = ms => new Date(ms).toISOString();
@@ -29,6 +33,14 @@ export class BrokerTradingService {
     if (!['DEMO', 'LIVE'].includes(mode)) throw new Error('BrokerTradingService requires DEMO or LIVE mode.');
     Object.assign(this, { mode, policy, database, marketDataRepository, decisionsRepository, getConnector, getSettings, executionEnabled, clock });
     this.queue = Promise.resolve();
+  }
+
+  // One-time, non-destructive bridge for records written by earlier versions.
+  // Canonical writes go to commands/{connectorId}; legacy records remain in place.
+  async migrateLegacyCommands(connectorId) {
+    const legacy = await this.database.get(legacyRoot(connectorId));
+    if (!legacy || typeof legacy !== 'object' || Array.isArray(legacy)) return;
+    await this.database.transaction(root(connectorId), current => ({ ...legacy, ...(current && typeof current === 'object' ? current : {}) }));
   }
 
   // One decision at a time, so two symbols cannot both use the same risk budget.
@@ -51,7 +63,8 @@ export class BrokerTradingService {
     const connector = await this.getConnector();
     if (!connector?.connectorId || !connector.accountId) return { blocked: 'CONNECTOR_NOT_READY' };
 
-    const account = await this.database.get(`broker_accounts/${connector.connectorId}`);
+    const account = await this.database.get(accountPath(this.mode, connector.accountId))
+      || await this.database.get(`${DB_PATHS.legacyBrokerAccountRoot}/${connector.connectorId}`);
     const expectedType = this.mode === 'LIVE' ? 'REAL' : 'DEMO';
     if (!account || account.mode !== this.mode || account.accountType !== expectedType || account.accountId !== connector.accountId) {
       return { blocked: 'ACCOUNT_NOT_VERIFIED' };
@@ -62,7 +75,7 @@ export class BrokerTradingService {
   }
 
   async metadataFor(connectorId, accountId) {
-    const stored = await this.database.get(`broker_symbol_metadata/${connectorId}`) || {};
+    const stored = await this.database.get(`${DB_PATHS.legacyBrokerMetadataRoot}/${connectorId}`) || {};
     return Object.fromEntries(Object.entries(stored)
       .filter(([, item]) => item.mode === this.mode && item.accountId === accountId && this.clock() - Date.parse(item.receivedAt) <= METADATA_MAX_AGE_MS)
       .map(([symbol, item]) => [symbol, item.metadata]));
@@ -116,14 +129,17 @@ export class BrokerTradingService {
     if (context.blocked) return noTrade([context.blocked]);
 
     const { connector, account } = context;
+    await this.migrateLegacyCommands(connector.connectorId);
     const commands = await this.database.get(root(connector.connectorId)) || {};
     const snapshotAt = Date.parse(account.receivedAt);
     const reserved = Object.values(commands).filter(item =>
-      (item.status === 'PENDING' && Date.parse(item.expiresAt) > now) ||
-      ['CLAIMED', 'UNKNOWN', 'ACCEPTED'].includes(item.status) ||
-      (item.status === 'FILLED' && Date.parse(item.resultAt) >= snapshotAt));
+      item.mode === this.mode && item.simulationOnly !== true && (
+        (item.status === 'PENDING' && Date.parse(item.expiresAt) > now) ||
+        ['CLAIMED', 'ACKNOWLEDGED', 'UNKNOWN', 'ACCEPTED'].includes(item.status) ||
+        (['FILLED', 'PARTIAL'].includes(item.status) && Date.parse(item.resultAt) >= snapshotAt)
+      ));
 
-    const day = await this.database.get(`broker_day/${connector.connectorId}`);
+    const day = await this.database.get(`${DB_PATHS.legacyBrokerDayRoot}/${connector.connectorId}`);
     const risk = evaluateRisk({
       policy: this.policy, symbol, stopDistance: signal.stopDistance, account,
       dayStartEquity: day?.date === iso(now).slice(0, 10) ? day.startEquity : null,
@@ -171,6 +187,7 @@ export class BrokerTradingService {
     const context = await this.tradingContext();
     if (context.blocked || mode !== this.mode || context.connector.connectorId !== connectorId || context.account.accountId !== accountId) return null;
 
+    await this.migrateLegacyCommands(connectorId);
     const now = this.clock();
     const claimToken = randomUUID();
     const result = await this.database.transaction(root(connectorId), current => {
@@ -180,7 +197,7 @@ export class BrokerTradingService {
         if (item.status === 'PENDING' && Date.parse(item.expiresAt) <= now) records[id] = { ...item, status: 'EXPIRED' };
       }
       const next = Object.values(records)
-        .filter(item => item.status === 'PENDING' && item.accountId === accountId && item.mode === mode)
+        .filter(item => item.simulationOnly !== true && item.status === 'PENDING' && item.connectorId === connectorId && item.accountId === accountId && item.mode === mode)
         .sort((a, b) => a.createdAt.localeCompare(b.createdAt))[0];
       if (next) records[next.commandId] = { ...next, status: 'CLAIMED', claimToken, claimedAt: iso(now) };
       return records;
@@ -196,11 +213,32 @@ export class BrokerTradingService {
     };
   }
 
+  async recordCommandAcknowledgement({ connectorId, commandId, accountId, mode, acknowledgement = {} } = {}) {
+    if (mode !== this.mode || !['DEMO', 'LIVE'].includes(mode)) throw new Error('Broker acknowledgement mode mismatch.');
+    if (typeof acknowledgement.preflightAccepted !== 'boolean') throw new Error('preflightAccepted must be an explicit boolean.');
+    if (!/^[a-f0-9]{24}$/.test(String(commandId))) throw Object.assign(new Error('Invalid command ID.'), { status: 400 });
+    await this.migrateLegacyCommands(connectorId);
+    const now = this.clock();
+    const status = acknowledgement.preflightAccepted ? 'ACKNOWLEDGED' : 'REJECTED';
+    const saved = await this.database.transaction(`${root(connectorId)}/${commandId}`, current => {
+      if (!current || current.connectorId !== connectorId || current.accountId !== accountId || current.mode !== mode || current.simulationOnly === true) return current;
+      if (current.status === status) return current;
+      if (current.status !== 'CLAIMED' || Date.parse(current.expiresAt) <= now) return current;
+      return { ...current, status, acknowledgement: { accepted: acknowledgement.preflightAccepted, reason: String(acknowledgement.reason || '').slice(0, 500), receivedAt: iso(now) }, updatedAt: iso(now) };
+    });
+    const record = saved?.value;
+    if (!record || record.connectorId !== connectorId || record.accountId !== accountId || record.mode !== mode || record.status !== status) {
+      throw Object.assign(new Error('Command is not claimable or connector/account binding mismatched.'), { status: 409, code: 'COMMAND_NOT_CLAIMED' });
+    }
+    return { accepted: true, commandId, status, receivedAt: iso(now) };
+  }
+
   async recordExecutionResult({ connectorId, commandId, accountId, mode, resultStatus, brokerResult = {} }) {
-    const status = String(resultStatus || '').toUpperCase();
-    if (!['FILLED', 'ACCEPTED', 'REJECTED', 'UNKNOWN'].includes(status)) throw Object.assign(new Error('Unsupported result status.'), { status: 400 });
+    let status = String(resultStatus || '').toUpperCase();
+    if (!['FILLED', 'ACCEPTED', 'REJECTED', 'UNKNOWN', 'PARTIAL'].includes(status)) throw Object.assign(new Error('Unsupported result status.'), { status: 400 });
     if (!/^[a-f0-9]{24}$/.test(String(commandId))) throw Object.assign(new Error('Invalid command ID.'), { status: 400 });
 
+    await this.migrateLegacyCommands(connectorId);
     const text = value => String(value ?? '').slice(0, 200);
     const report = {
       retcode: Number(brokerResult?.retcode) || 0,
@@ -210,17 +248,22 @@ export class BrokerTradingService {
       price: Number(brokerResult?.price) || 0,
       volume: Number(brokerResult?.volume) || 0
     };
+    const existing = await this.database.get(`${root(connectorId)}/${commandId}`);
+    // The MT5 connector v1.20 maps DONE_PARTIAL to FILLED. Preserve the
+    // actual volume truth by downgrading that result when the reported volume
+    // is positive but smaller than the approved command volume.
+    if (status === 'FILLED' && Number(existing?.volume) > 0 && report.volume > 0 && report.volume + 1e-8 < Number(existing.volume)) status = 'PARTIAL';
 
     const saved = await this.database.transaction(`${root(connectorId)}/${commandId}`, current => {
       if (current === null) return null;
-      if (current.accountId !== accountId || current.mode !== mode) return current;
-      if (current.status === 'FILLED' || current.status === 'PENDING') return current;
-      if (current.status === 'REJECTED' && status !== 'FILLED') return current;
+      if (current.connectorId !== connectorId || current.accountId !== accountId || current.mode !== mode || current.simulationOnly === true) return current;
+      if (['FILLED', 'REJECTED', 'EXPIRED'].includes(current.status)) return current;
+      if (!['CLAIMED', 'ACKNOWLEDGED', 'ACCEPTED', 'UNKNOWN'].includes(current.status)) return current;
       return { ...current, status, brokerResult: report, resultAt: iso(this.clock()) };
     });
 
     const record = saved.value;
-    if (!record || record.accountId !== accountId || record.mode !== mode || record.status === 'PENDING') {
+    if (!record || record.accountId !== accountId || record.mode !== mode || !['FILLED', 'PARTIAL', 'ACCEPTED', 'REJECTED', 'UNKNOWN'].includes(record.status)) {
       throw Object.assign(new Error('Command not found or not claimed by this account.'), { status: 409, code: 'COMMAND_NOT_CLAIMED' });
     }
     return { accepted: true, commandId, status: record.status };
@@ -230,26 +273,36 @@ export class BrokerTradingService {
   async onAccountSnapshot(connectorId, account) {
     const now = this.clock();
     const date = iso(now).slice(0, 10);
-    await this.database.transaction(`broker_day/${connectorId}`, current =>
+    await this.database.transaction(`${DB_PATHS.legacyBrokerDayRoot}/${connectorId}`, current =>
       current?.date === date && current.accountId === account.accountId
         ? current
         : { date, accountId: account.accountId, startEquity: account.equity });
 
+    await this.migrateLegacyCommands(connectorId);
     const positions = account.positions || [];
-    const evidence = [...positions, ...(account.pendingOrders || []), ...(account.recentDeals || [])];
-
     await this.database.transaction(root(connectorId), current => {
       if (current === null) return null;
       const records = { ...current };
       for (const [id, item] of Object.entries(records)) {
-        if (item.accountId !== account.accountId) continue;
+        if (item.accountId !== account.accountId || item.mode !== this.mode || item.simulationOnly === true) continue;
         if (item.status === 'PENDING' && Date.parse(item.expiresAt) <= now) records[id] = { ...item, status: 'EXPIRED' };
-        if (!['CLAIMED', 'UNKNOWN', 'ACCEPTED'].includes(item.status)) continue;
+        if (!['CLAIMED', 'ACKNOWLEDGED', 'UNKNOWN', 'ACCEPTED', 'PARTIAL'].includes(item.status)) continue;
 
         const age = now - Date.parse(item.claimedAt);
-        if (evidence.some(entry => entry.comment === tagOf(id))) {
-          records[id] = { ...item, status: 'FILLED', resultAt: iso(now), reconciled: 'FOUND_AT_BROKER' };
-        } else if (age > NOT_AT_BROKER_AFTER_MS && !positions.some(p => p.symbol === item.symbol)) {
+        const matchingPositions = positions.filter(entry => entry.comment === tagOf(id));
+        const matchingOrders = (account.pendingOrders || []).filter(entry => entry.comment === tagOf(id));
+        const matchingDeals = (account.recentDeals || []).filter(entry => entry.comment === tagOf(id));
+        if (matchingPositions.length) {
+          const observedVolume = matchingPositions.reduce((sum, entry) => sum + Number(entry.volume || 0), 0);
+          const partial = Number(item.volume) > 0 && observedVolume > 0 && observedVolume + 1e-8 < Number(item.volume);
+          records[id] = { ...item, status: partial ? 'PARTIAL' : 'FILLED', resultAt: iso(now), reconciled: partial ? 'PARTIAL_FILL_FOUND_AT_BROKER' : 'FOUND_AT_BROKER' };
+        } else if (matchingDeals.length) {
+          const observedVolume = matchingDeals.reduce((sum, entry) => sum + Number(entry.volume || 0), 0);
+          const partial = Number(item.volume) > 0 && observedVolume > 0 && observedVolume + 1e-8 < Number(item.volume);
+          records[id] = { ...item, status: partial ? 'PARTIAL' : 'FILLED', resultAt: iso(now), reconciled: partial ? 'PARTIAL_DEAL_VOLUME_FOUND_AT_BROKER' : 'FOUND_AT_BROKER' };
+        } else if (matchingOrders.length) {
+          records[id] = { ...item, status: 'ACCEPTED', resultAt: iso(now), reconciled: 'PENDING_ORDER_FOUND_AT_BROKER' };
+        } else if (item.status !== 'PARTIAL' && age > NOT_AT_BROKER_AFTER_MS && !positions.some(p => p.symbol === item.symbol) && !(account.pendingOrders || []).some(order => order.symbol === item.symbol)) {
           records[id] = { ...item, status: 'REJECTED', resultAt: iso(now), reconciled: 'NOT_FOUND_AT_BROKER' };
         } else if (item.status === 'CLAIMED' && age > UNKNOWN_AFTER_MS) {
           records[id] = { ...item, status: 'UNKNOWN' };
