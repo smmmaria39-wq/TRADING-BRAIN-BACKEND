@@ -59,6 +59,16 @@ import { calculateRSI } from './src/indicators/rsi.js';
 import { calculateMACD } from './src/indicators/macd.js';
 import { calculateATR } from './src/indicators/atr.js';
 import { calculateADX } from './src/indicators/adx.js';
+import { RiskEngine } from './src/risk/risk.engine.js';
+import { SafetyGuard } from './src/risk/safety.guard.js';
+import { LotSizeManager } from './src/risk/lot-size.manager.js';
+import { StopLossManager } from './src/risk/stop-loss.manager.js';
+import { ExposureManager } from './src/risk/exposure.manager.js';
+import { DrawdownManager } from './src/risk/drawdown.manager.js';
+import { PositionLimits } from './src/risk/position.limits.js';
+import { AccountManager } from './src/account/account.manager.js';
+import { assertValidAccount } from './src/account/account.validator.js';
+import { CommandManager } from './src/execution/command.manager.js';
 import { notificationService } from './src/services/notification.service.js';
 import AuthenticationService, {
   verifyDashboardPassword
@@ -666,16 +676,52 @@ function initializeServices() {
 
   const accountService = Object.freeze({
     async getVirtualAccount() {
-      const account = await tradesRepository.getVirtualAccount();
+      if (environment.defaultMode === 'PAPER') {
+        const account = await tradesRepository.getVirtualAccount();
+        return account || {
+          mode: 'PAPER',
+          initialized: false,
+          balance: null,
+          equity: null,
+          realizedPnl: null,
+          unrealizedPnl: null
+        };
+      }
 
-      return account || {
-        mode: 'PAPER',
-        initialized: false,
-        balance: null,
-        equity: null,
-        realizedPnl: null,
-        unrealizedPnl: null
-      };
+      // Broker account snapshots continue to be collected by ConnectorService
+      // and persisted at broker_accounts/{connectorId}. Re-read that existing
+      // record here rather than creating a parallel account database path.
+      const verified = await getVerifiedConnector(heartbeatService);
+      if (!verified) {
+        return {
+          mode: environment.defaultMode,
+          initialized: false,
+          verified: false,
+          reason: 'CONNECTOR_NOT_READY'
+        };
+      }
+
+      const snapshot = await getVerifiedBrokerAccount(verified.connector);
+      if (!snapshot) {
+        return {
+          mode: environment.defaultMode,
+          connectorId: verified.connector.connectorId,
+          accountId: verified.connector.accountId || null,
+          initialized: false,
+          verified: false,
+          reason: 'VERIFIED_BROKER_ACCOUNT_SNAPSHOT_MISSING_OR_STALE'
+        };
+      }
+
+      const brokerAccountManager = new AccountManager({
+        mode: environment.defaultMode
+      });
+      return brokerAccountManager.acceptBrokerSnapshot(snapshot, {
+        expectedConnectorId: verified.connector.connectorId,
+        registeredConnectorId: verified.connector.connectorId,
+        expectedAccountId: verified.connector.accountId,
+        mode: environment.defaultMode
+      });
     }
   });
 
@@ -1039,6 +1085,8 @@ function initializeServices() {
   });
 
   let brainEngine = null;
+  let paperAccountManager = null;
+  let paperCommandManager = null;
   if (environment.defaultMode === 'PAPER') {
     const timeframeManager = new TimeframeManager({
       minimumCandles: { M5: 60, M15: 60 },
@@ -1065,7 +1113,8 @@ function initializeServices() {
         trend: { direction: trendDirection, strength: adx14.adx, fastAverage: ema20, slowAverage: ema50 },
         momentum: { direction: momentumDirection, rsi14, macdHistogram: macd.histogram },
         indicators: { ema20, ema50, rsi14, macd, atr14, adx14 },
-        priceAction: { candleDirection: close > Number(latestCandle.open) ? 'BULLISH' : close < Number(latestCandle.open) ? 'BEARISH' : 'NEUTRAL' },
+        priceAction: { candleDirection: close > Number(latestCandle.open) ? 'BULLISH' : close < Number(latestCandle.open) ? 'BEARISH' : 'NEUTRAL', patterns: [] },
+        candles: { latest: latestCandle, count: candles.length },
         sourceCandleId: latestCandle.candleId || latestCandle.id || null,
         sourceTimestamp: latestCandle.closeTime || latestCandle.timestamp,
         evaluatedAt: new Date().toISOString()
@@ -1086,8 +1135,42 @@ function initializeServices() {
       m5Engine: new M5Engine({ analyser: args => analyseFeatures({ ...args, timeframe: 'M5' }), timeframeManager }),
       m15Engine: new M15Engine({ analyser: args => analyseFeatures({ ...args, timeframe: 'M15' }), timeframeManager }),
       strategyManager, decisionEngine, decisionCoordinator,
-      // Until PAPER risk dependencies are fully assembled, any proposal is denied.
-      riskEngine: { evaluate: async () => ({ allowed: false, reasons: ['PAPER_RISK_APPROVAL_NOT_WIRED'] }) },
+      riskEngine: (() => {
+        paperAccountManager = new AccountManager({ repository: tradesRepository, mode: 'PAPER' });
+        paperCommandManager = new CommandManager({ repository: connectorRepository, mode: 'PAPER' });
+        const safetyGuard = new SafetyGuard({
+          mode: 'PAPER',
+          controlsProvider: async ({ context }) => context.controls || await databaseService.get(DB_PATHS.controls),
+          readinessCheck: async () => (await healthMonitor.checkReadiness()).ready === true,
+          freshnessCheck: async ({ marketData }) => Boolean(marketData?.M5?.length && marketData?.M15?.length),
+          duplicateCheck: async () => false,
+          settingsValidator: async () => (await settingsService.getSettings())?.mode === 'PAPER',
+          accountBindingCheck: async ({ account }) => account?.mode === 'PAPER' && account?.accountId === 'virtual' && account?.virtual === true,
+          connectorHealthCheck: async () => true,
+          emergencyStopProvider: async ({ context }) => (context.controls || await databaseService.get(DB_PATHS.controls))?.emergencyStop === false
+        });
+        const exposureManager = new ExposureManager({ mode: 'PAPER' });
+        const riskEngine = new RiskEngine({
+          mode: 'PAPER', safetyGuard,
+          lotSizeManager: new LotSizeManager({ mode: 'PAPER', riskFraction: PAPER_CONFIG.risk.riskPerPosition, maxRiskFraction: PAPER_CONFIG.risk.maxRiskPerInstrument }),
+          drawdownManager: new DrawdownManager({ mode: 'PAPER', maximumDailyLossFraction: PAPER_CONFIG.risk.maxDailyDrawdown }),
+          positionLimits: new PositionLimits({ mode: 'PAPER', maxOpenPositions: PAPER_CONFIG.risk.maxOpenPositions, maxPerSymbol: 1 }),
+          stopLossManager: new StopLossManager({ maximumStopDistanceByInstrument: PAPER_CONFIG.risk.maximumStopDistanceByInstrument }),
+          exposureManager,
+          maxAggregateRisk: PAPER_CONFIG.risk.maxAggregateOpenRisk,
+          maxInstrumentRisk: PAPER_CONFIG.risk.maxRiskPerInstrument,
+          maxTotalMargin: PAPER_CONFIG.risk.maxTotalMarginUsage,
+          maxInstrumentMargin: PAPER_CONFIG.risk.maxInstrumentMarginUsage
+        });
+        // Expose durable command/account services for the execution workflow; commands
+        // remain PAPER simulation-only and require explicit risk approval.
+        return riskEngine;
+      })(),
+      accountProvider: async () => {
+        const account = await paperAccountManager.initialize();
+        assertValidAccount(account, { mode: 'PAPER' });
+        return { ...account, dailyStartingEquity: account.dailyStartingEquity ?? account.initialBalance, dailyRealizedPnl: account.dailyRealizedPnl ?? account.realizedPnl, dailyUnrealizedPnl: account.dailyUnrealizedPnl ?? account.unrealizedPnl };
+      },
       settingsProvider: settingsService, healthMonitor,
       positionsProvider: () => tradesRepository.listPositions({ limit: 500 }),
       controlsProvider: () => databaseService.get(DB_PATHS.controls),
@@ -1116,6 +1199,7 @@ function initializeServices() {
     trades: tradesService,
     analytics: analyticsService,
     settings: settingsService,
+    commandManager: paperCommandManager,
 
     healthMonitor,
     brain: brainEngine,
