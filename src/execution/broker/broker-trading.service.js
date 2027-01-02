@@ -148,6 +148,7 @@ export class BrokerTradingService {
       metadata: await this.metadataFor(connector.connectorId, account.accountId),
       reserved
     });
+    if (this.policy.tiered) base.riskTier = this.policy.limitsFor(account).tier;
     if (!risk.allowed) return noTrade(risk.reasons);
 
     const entry = Number(latest.close);
