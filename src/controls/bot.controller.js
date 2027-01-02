@@ -7,12 +7,14 @@ import { manualPause } from './manual-pause.js';
 import { emergencyStop } from './emergency-stop.js';
 import { databaseService } from '../database/database.service.js';
 import { DB_PATHS } from '../database/database.schema.js';
+import { environment } from '../config/environment.js';
 export class BotController {
   constructor({ readinessCheck } = {}) { this.readinessCheck = readinessCheck; }
   async status() {
-    const [controls, enabled] = await Promise.all([databaseService.get(DB_PATHS.controls), botSwitch.getState()]);
-    const pause = await manualPause.getState();
-    return { mode: 'PAPER', enabled, paused: pause.paused, pauseReason: pause.reason, pauseExpiresAt: pause.expiresAt, emergencyStop: controls?.emergencyStop === true, emergencyStopReason: controls?.emergencyStopReason || null };
+    const [controlsValue, settingsValue, pause] = await Promise.all([databaseService.get(DB_PATHS.controls), databaseService.get(DB_PATHS.brainSettings), manualPause.getState()]);
+    const controls = controlsValue && typeof controlsValue === 'object' ? controlsValue : {};
+    const settings = settingsValue && typeof settingsValue === 'object' ? settingsValue : {};
+    return { mode: environment.defaultMode, enabled: settings.enabled === true && controls.enabled !== false, paused: controls.paused === true || pause.paused, pauseReason: controls.pauseReason || pause.reason, pauseExpiresAt: controls.pauseExpiresAt || pause.expiresAt, emergencyStop: controls.emergencyStop !== false, emergencyStopReason: controls.emergencyStopReason || (controls.emergencyStop === false ? null : 'EMERGENCY_STOP_STATE_UNCONFIRMED') };
   }
   async enable(actor = 'dashboard') {
     if (await emergencyStop.isActive()) throw new Error('Cannot enable while emergency stop is active.');

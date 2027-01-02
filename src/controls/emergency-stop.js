@@ -18,8 +18,10 @@ export class EmergencyStop {
     const ready = await readinessCheck();
     if (!(ready === true || ready?.ready === true)) throw new Error('System is not ready; emergency stop remains active.');
     const result = await databaseService.transaction(DB_PATHS.controls, current => {
-      if (!current || current.emergencyStop !== true) return current || { emergencyStop: true, emergencyStopReason: 'STOP_STATE_UNCONFIRMED' };
-      return { ...current, emergencyStop: false, emergencyStopReason: null, emergencyStopClearedAt: isoNow(), paused: false, pauseReason: null, updatedAt: isoNow(), updatedBy: String(actor || 'dashboard').slice(0, 128) };
+      if (current?.emergencyStop === false) return current;
+      // Missing state is treated as active by getStatus(); once readiness has
+      // explicitly passed, the authenticated clear operation may initialize it.
+      return { ...(current || {}), emergencyStop: false, emergencyStopReason: null, emergencyStopClearedAt: isoNow(), paused: false, pauseReason: null, updatedAt: isoNow(), updatedBy: String(actor || 'dashboard').slice(0, 128) };
     });
     if (!result?.committed && result?.committed !== undefined) throw new Error('Emergency-stop clear was not committed.');
     if (result?.value?.emergencyStop !== false) throw new Error('Emergency-stop state could not be confirmed clear.');
