@@ -6,6 +6,7 @@
 // ===============================================
 import { databaseService } from '../database/database.service.js';
 import { environment, isExecutionEnabled } from '../config/environment.js';
+import { DB_PATHS, paths, selectBrokerReconciliationCommands } from '../database/database.schema.js';
 
 const TIMEFRAME_DURATION_MS = Object.freeze({
   M5: 5 * 60 * 1000,
@@ -393,9 +394,37 @@ export class ConnectorService {
     };
     if (![record.highWaterMarkEquity, ...(record.dailyStartingEquity === null ? [] : [record.dailyStartingEquity]), ...(record.dailyRealizedPnl === null ? [] : [record.dailyRealizedPnl]), ...(record.dailyUnrealizedPnl === null ? [] : [record.dailyUnrealizedPnl])].every(Number.isFinite)) throw new Error('Invalid equity high-water mark or daily P&L snapshot.');
     if (connector.accountId && connector.accountId !== accountId) throw new Error('Connector is already bound to a different broker account.');
-    const previous = await this.database.get(`broker_accounts/${id}`);
+    const previous = await this.database.get(`${DB_PATHS.legacyBrokerAccountRoot}/${id}`);
     if (previous?.accountId && previous.accountId !== accountId) throw new Error('Stored broker account binding mismatch.');
-    await this.database.set(`broker_accounts/${id}`, record);
+    // Materialize the latest broker truth into stable lifecycle paths. Validate
+    // every broker key before the first write, so malformed snapshots cannot leave
+    // a partially persisted account record. Positions/orders reflect current state;
+    // deal history is retained.
+    const keyed = (items, idKeys) => {
+      const records = {};
+      for (const item of items) {
+        const key = idKeys.map(field => item[field]).find(value => value !== undefined && value !== null && String(value) !== '');
+        if (key === undefined) throw new Error('Broker snapshot item is missing a stable ticket/id.');
+        const normalized = String(key);
+        if (!/^[A-Za-z0-9_-]{1,128}$/.test(normalized)) throw new Error('Broker snapshot ticket/id is not a valid database key.');
+        if (Object.hasOwn(records, normalized)) throw new Error('Broker snapshot contains duplicate ticket/id values.');
+        records[normalized] = item;
+      }
+      return records;
+    };
+    const positionsById = keyed(positions, ['positionId', 'ticket', 'identifier', 'id']);
+    const ordersById = keyed(pendingOrders, ['orderId', 'ticket', 'order', 'id']);
+    const dealsById = keyed(recentDeals, ['dealId', 'ticket', 'deal', 'id']);
+    const stampRecord = (item, key, field) => ({ ...item, schemaVersion: 1, connectorId: id, mode: this.mode, accountId, [field]: key, updatedAt: now });
+    await this.database.set(paths.brokerPositions(this.mode, accountId), Object.fromEntries(Object.entries(positionsById).map(([key, item]) => [key, stampRecord(item, key, 'positionId')])));
+    await this.database.set(paths.brokerOrders(this.mode, accountId), Object.fromEntries(Object.entries(ordersById).map(([key, item]) => [key, stampRecord(item, key, 'orderId')])));
+    for (const [key, item] of Object.entries(dealsById)) {
+      await this.database.set(`${paths.brokerDeals(this.mode, accountId)}/${key}`, stampRecord(item, key, 'dealId'));
+    }
+    // Publish the fresh account snapshot last so a failed lifecycle write cannot
+    // advertise the snapshot as current to the execution gate.
+    await this.database.set(`${DB_PATHS.legacyBrokerAccountRoot}/${id}`, record);
+    await this.database.set(paths.brokerAccount(this.mode, accountId), record);
     await this.brokerExecution?.onAccountSnapshot(id, record);
     await this.connectors.updateConnector(id, { accountId, accountType, mode: this.mode, accountSnapshotAt: now, accountSnapshotFresh: true });
     return { accepted: true, connectorId: id, accountId, accountType, mode: this.mode, verified: true, receivedAt: now, positionCount: positions.length, pendingOrderCount: pendingOrders.length, recentDealCount: recentDeals.length };
@@ -405,7 +434,8 @@ export class ConnectorService {
     const id = requiredString(connectorId, 'connectorId');
     const connector = await this.connectors.getConnector(id);
     if (!connector || !connector.accountId) return null;
-    const account = await this.database.get(`broker_accounts/${id}`);
+    const account = await this.database.get(paths.brokerAccount(this.mode, connector.accountId))
+      || await this.database.get(`${DB_PATHS.legacyBrokerAccountRoot}/${id}`);
     if (!account || account.accountId !== connector.accountId || account.mode !== this.mode || account.verified !== true) return null;
     return account;
   }
@@ -438,7 +468,7 @@ export class ConnectorService {
     const { validateCommand } = await import('../execution/command.validator.js');
     const validation = validateCommand(record, { now, expectedConnectorId: connectorId, expectedMode: 'PAPER', expectedAccountId: 'virtual' });
     if (!validation.valid) throw new Error(`Invalid simulation command: ${validation.errors.join(', ')}`);
-    const path = `commands/${connectorId}`;
+    const path = paths.commands(connectorId);
     const saved = await this.database.transaction(path, current => {
       const records = current && typeof current === 'object' ? current : {};
       const prior = Object.values(records).find(item => item?.idempotencyKey === idempotencyKey);
@@ -463,7 +493,7 @@ export class ConnectorService {
     const maxAge = this.heartbeatService.maxAgeMs;
     const now = Date.now();
     if (!Number.isFinite(heartbeat) || now - heartbeat > maxAge || heartbeat > now + 30000) throw new Error('Connector heartbeat is stale or invalid.');
-    const result = await this.database.transaction(`commands/${id}`, current => {
+    const result = await this.database.transaction(paths.commands(id), current => {
       const records = current && typeof current === 'object' ? current : {};
       let changed = false;
       for (const [key, item] of Object.entries(records)) {
@@ -484,9 +514,13 @@ export class ConnectorService {
 
   async recordCommandAcknowledgement({ connectorId, commandId, accountId = 'virtual', mode = this.mode, acknowledgement = {} } = {}) {
     const id = requiredString(connectorId, 'connectorId'); const cid = requiredString(commandId, 'commandId');
-    if (this.mode !== 'PAPER' || mode !== 'PAPER' || accountId !== 'virtual') throw new Error('Only PAPER simulation acknowledgements are accepted.');
+    if (this.mode !== 'PAPER') {
+      if (!this.brokerExecution || mode !== this.mode) throw new Error('Broker acknowledgement mode mismatch.');
+      return this.brokerExecution.recordCommandAcknowledgement({ connectorId: id, commandId: cid, accountId, mode, acknowledgement });
+    }
+    if (mode !== 'PAPER' || accountId !== 'virtual') throw new Error('Only PAPER simulation acknowledgements are accepted.');
     if (typeof acknowledgement.preflightAccepted !== 'boolean') throw new Error('preflightAccepted must be an explicit boolean.');
-    const now = Date.now(); const path = `commands/${id}/${cid}`;
+    const now = Date.now(); const path = `${paths.commands(id)}/${cid}`;
     const result = await this.database.transaction(path, current => {
       if (!current || current.connectorId !== id || current.accountId !== 'virtual' || current.mode !== 'PAPER' || current.simulationOnly !== true) return;
       if (current.status === (acknowledgement.preflightAccepted ? 'ACKNOWLEDGED' : 'REJECTED')) return current;
@@ -509,7 +543,7 @@ export class ConnectorService {
     const status = String(resultStatus || '').toUpperCase();
     if (!['FILLED', 'REJECTED'].includes(status)) throw new Error('PAPER result status must be FILLED or REJECTED.');
     if (!result || typeof result !== 'object' || Array.isArray(result) || Object.keys(result).length > 30 || Object.keys(result).some(key => /broker|ticket|order.?id|execution.?price|fill.?price/i.test(key))) throw new Error('Invalid or broker-specific simulation result.');
-    const now = Date.now(); const path = `commands/${id}/${cid}`;
+    const now = Date.now(); const path = `${paths.commands(id)}/${cid}`;
     const saved = await this.database.transaction(path, current => {
       if (!current || current.connectorId !== id || current.accountId !== 'virtual' || current.mode !== 'PAPER' || current.simulationOnly !== true) return;
       if (current.status === status) return current;
@@ -533,7 +567,7 @@ export class ConnectorService {
     if (metadata.currencyConversionRequired && (!Number.isFinite(Number(metadata.accountCurrencyConversionRate)) || Number(metadata.accountCurrencyConversionRate) <= 0)) throw new Error('Required account-currency conversion rate is missing.');
     if (!Array.isArray(metadata.allowedOrderTypes) || metadata.allowedOrderTypes.length === 0 || metadata.allowedOrderTypes.some(value => !['MARKET', 'LIMIT', 'STOP', 'STOP_LIMIT'].includes(value))) throw new Error('Explicit supported broker order types are required.');
     const record = { schemaVersion: 1, connectorId: id, accountId, mode: this.mode, symbol: normalizedSymbol, metadata: { tickSize: Number(metadata.tickSize), tickValuePerLot: Number(metadata.tickValuePerLot), contractSize: Number(metadata.contractSize), profitCurrency: metadata.profitCurrency.trim().toUpperCase(), accountCurrencyConversionRate: metadata.accountCurrencyConversionRate == null ? null : Number(metadata.accountCurrencyConversionRate), volumeMin: Number(metadata.volumeMin), volumeMax: Number(metadata.volumeMax), volumeStep: Number(metadata.volumeStep), point: Number(metadata.point), digits: Number(metadata.digits), stopsLevel: Number(metadata.stopsLevel ?? 0), freezeLevel: Number(metadata.freezeLevel ?? 0), marginPerLot: metadata.marginPerLot == null ? null : Number(metadata.marginPerLot), allowedOrderTypes: metadata.allowedOrderTypes }, receivedAt: new Date().toISOString() };
-    await this.database.set(`broker_symbol_metadata/${id}/${normalizedSymbol}`, record);
+    await this.database.set(paths.brokerMetadata(id, normalizedSymbol), record);
     return { accepted: true, connectorId: id, accountId, mode: this.mode, symbol: normalizedSymbol, receivedAt: record.receivedAt };
   }
 
@@ -543,13 +577,18 @@ export class ConnectorService {
       if (accountId !== 'virtual') throw new Error('PAPER reconciliation is bound to the virtual account.');
       const connector = await this.connectors.getConnector(id);
       if (!connector || connector.disabled) throw new Error('Registered, enabled connector is required.');
-      const commands = await this.database.get(`commands/${id}`) || {};
+      const commands = await this.database.get(paths.commands(id)) || {};
       return { connectorId: id, accountId: 'virtual', mode: 'PAPER', checkedAt: new Date().toISOString(), commands: Object.values(commands).filter(item => item?.simulationOnly === true && item.executionTarget === 'VIRTUAL') };
     }
     const account = await this.getBoundAccount(id);
     if (!account || account.accountId !== accountId) throw new Error('Broker account binding mismatch.');
-    const commands = await this.database.get(`commands/${id}`) || {};
-    return { connectorId: id, accountId, mode: this.mode, checkedAt: new Date().toISOString(), accountSnapshotAt: account.receivedAt, positions: account.positions, pendingOrders: account.pendingOrders, recentDeals: account.recentDeals, commands: Object.values(commands).filter(item => item && item.commandType && ['SUBMITTED', 'ACCEPTED', 'FILLED', 'UNKNOWN'].includes(item.status)) };
+    const canonical = await this.database.get(paths.commands(id)) || {};
+    const legacy = await this.database.get(`${DB_PATHS.legacyBrokerCommandRoot}/${id}`) || {};
+    const merged = { ...legacy, ...canonical };
+    const commands = selectBrokerReconciliationCommands(merged, { mode: this.mode, accountId });
+    const result = { connectorId: id, accountId, mode: this.mode, checkedAt: new Date().toISOString(), accountSnapshotAt: account.receivedAt, positions: account.positions || [], pendingOrders: account.pendingOrders || [], recentDeals: account.recentDeals || [], commands };
+    await this.database.set(paths.brokerReconciliation(this.mode, accountId), { ...result, commandCount: commands.length });
+    return result;
   }
 
 }
