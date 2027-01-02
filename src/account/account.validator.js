@@ -21,10 +21,11 @@ export function validateAccount(account, { mode = account?.mode || 'PAPER', now 
   } else {
     if (!['DEMO','LIVE'].includes(mode)) errors.push('Unsupported account mode.');
     if (account.accountId === 'virtual' || account.virtual === true) errors.push('Broker account cannot use the virtual account identity.');
-    if (typeof account.broker !== 'string' || !account.broker.trim()) errors.push('Broker account snapshot requires broker identity.');
-    if (typeof account.accountType !== 'string' || !['DEMO','LIVE','UNKNOWN'].includes(account.accountType)) errors.push('Broker accountType must be DEMO, LIVE or UNKNOWN.');
+    if (!(typeof account.broker === 'string' && account.broker.trim()) && !(account.broker && typeof account.broker === 'object' && !Array.isArray(account.broker) && Object.values(account.broker).some(value => typeof value === 'string' && value.trim()))) errors.push('Broker account snapshot requires broker identity.');
+    if (typeof account.accountType !== 'string' || !['DEMO','REAL','UNKNOWN'].includes(account.accountType)) errors.push('Broker accountType must be DEMO, REAL or UNKNOWN.');
     if (account.mode !== mode) errors.push('Broker account mode does not match the requested mode.');
-    if (account.accountType !== mode) errors.push('Broker account type does not match the requested mode.');
+    const expectedAccountType = mode === 'LIVE' ? 'REAL' : 'DEMO';
+    if (account.accountType !== expectedAccountType) errors.push('Broker account type does not match the requested mode.');
     if (expectedConnectorId && (!account.connectorId || String(account.connectorId) !== String(expectedConnectorId))) errors.push('Broker connector identity is missing or mismatched.');
     if (expectedConnectorId && account.verified !== true) errors.push('Broker account snapshot is not verified.');
     if (account.margin !== undefined && (!finite(account.margin)||account.margin<0)) errors.push('margin must be non-negative and finite when supplied.');
