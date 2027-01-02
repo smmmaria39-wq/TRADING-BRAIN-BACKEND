@@ -396,6 +396,7 @@ export class ConnectorService {
     const previous = await this.database.get(`broker_accounts/${id}`);
     if (previous?.accountId && previous.accountId !== accountId) throw new Error('Stored broker account binding mismatch.');
     await this.database.set(`broker_accounts/${id}`, record);
+    await this.brokerExecution?.onAccountSnapshot(id, record);
     await this.connectors.updateConnector(id, { accountId, accountType, mode: this.mode, accountSnapshotAt: now, accountSnapshotFresh: true });
     return { accepted: true, connectorId: id, accountId, accountType, mode: this.mode, verified: true, receivedAt: now, positionCount: positions.length, pendingOrderCount: pendingOrders.length, recentDealCount: recentDeals.length };
   }
@@ -451,7 +452,11 @@ export class ConnectorService {
   /** Claim one fresh, eligible PAPER simulation command. */
   async claimCommand({ connectorId, accountId = 'virtual', mode = this.mode } = {}) {
     const id = requiredString(connectorId, 'connectorId');
-    if (this.mode !== 'PAPER' || mode !== 'PAPER' || accountId !== 'virtual') throw new Error('Only PAPER virtual simulation commands can be claimed.');
+    if (this.mode !== 'PAPER') {
+      if (!this.brokerExecution) throw new Error('Broker execution is not configured.');
+      return this.brokerExecution.claimCommand({ connectorId: id, accountId, mode });
+    }
+    if (mode !== 'PAPER' || accountId !== 'virtual') throw new Error('Only PAPER virtual simulation commands can be claimed.');
     const connector = await this.connectors.getConnector(id);
     if (!connector || connector.disabled === true || connector.mode !== 'PAPER') throw new Error('Registered PAPER connector is not ready.');
     const heartbeat = Date.parse(connector.lastHeartbeatAt || '');
@@ -495,7 +500,11 @@ export class ConnectorService {
 
   async recordExecutionResult({ connectorId, commandId, accountId = 'virtual', mode = this.mode, resultStatus, result = {}, brokerResult } = {}) {
     const id = requiredString(connectorId, 'connectorId'); const cid = requiredString(commandId, 'commandId');
-    if (this.mode !== 'PAPER' || mode !== 'PAPER' || accountId !== 'virtual') throw new Error('Broker execution results are prohibited; PAPER virtual results only.');
+    if (this.mode !== 'PAPER') {
+      if (!this.brokerExecution || mode !== this.mode) throw new Error('Broker execution mode mismatch.');
+      return this.brokerExecution.recordExecutionResult({ connectorId: id, commandId: cid, accountId, mode, resultStatus, brokerResult });
+    }
+    if (mode !== 'PAPER' || accountId !== 'virtual') throw new Error('Broker execution results are prohibited; PAPER virtual results only.');
     if (brokerResult !== undefined) throw new Error('brokerResult is prohibited for PAPER simulation.');
     const status = String(resultStatus || '').toUpperCase();
     if (!['FILLED', 'REJECTED'].includes(status)) throw new Error('PAPER result status must be FILLED or REJECTED.');
