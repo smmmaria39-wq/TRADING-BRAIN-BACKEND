@@ -142,3 +142,11 @@ test('broker command round-trip uses canonical commands path and reconciliation 
   writePath('reconciliation/DEMO/a', { commandCount: reconciliationCommands.length, commands: reconciliationCommands });
   assert.equal(readPath('reconciliation/DEMO/a').commandCount, 2);
 });
+
+test('tiered limits follow account size, including cent accounts', () => {
+  const policy = loadBrokerPolicy('LIVE', { LIVE_RISK_PROFILE: 'TIERED' });
+  const positions = (equity, currency = 'USD') => policy.limitsFor({ equity, currency }).maxOpenPositions;
+  assert.deepEqual([positions(10), positions(49.99), positions(50), positions(1000)], [1, 1, 2, 3]);
+  assert.equal(positions(1000, 'USC'), 1);
+  assert.equal(positions(6000, 'USC'), 2);
+});
