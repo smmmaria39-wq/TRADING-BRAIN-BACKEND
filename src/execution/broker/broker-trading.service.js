@@ -71,7 +71,9 @@ export class BrokerTradingService {
     }
     if (!(this.clock() - Date.parse(account.receivedAt) <= SNAPSHOT_MAX_AGE_MS)) return { blocked: 'ACCOUNT_SNAPSHOT_STALE' };
 
-    return { connector, account };
+    // Firebase does not store empty arrays: a verified snapshot with no
+    // positions or orders is read back without those fields.
+    return { connector, account: { ...account, positions: account.positions || [], pendingOrders: account.pendingOrders || [] } };
   }
 
   async metadataFor(connectorId, accountId) {
